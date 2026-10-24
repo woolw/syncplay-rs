@@ -1,8 +1,8 @@
 # Lint, test and build on every push and pull request.
 #
-# `runs-on` must match a label of the Forgejo runner (here: fedora_runner0).
-# The runner needs node for actions/checkout; build dependencies are installed
-# by .forgejo/scripts/setup-linux.sh (apt or dnf).
+# Runs on the runner's `docker` label. The Nix job follows the same pattern
+# as the dotfiles checks: nixos/nix image + Node.js bootstrapped for
+# actions/checkout.
 name: ci
 
 on:
@@ -11,25 +11,42 @@ on:
   pull_request:
 
 jobs:
-  test:
-    runs-on: fedora_runner0
+  nix:
+    name: Nix build, tests, fmt, clippy
+    runs-on: docker
+    container:
+      image: nixos/nix:latest
     steps:
-      - uses: https://code.forgejo.org/actions/checkout@v4
+      - name: Bootstrap Node.js
+        run: nix-env -iA nixpkgs.nodejs
+
+      - uses: actions/checkout@v4
+
+      - name: Configure Nix
+        run: |
+          echo "experimental-features = nix-command flakes" >> /etc/nix/nix.conf
+          # Builds run inside the job container already.
+          echo "sandbox = false" >> /etc/nix/nix.conf
+
+      - name: Build package (runs unit tests)
+        run: nix build -L .#default
+
+      - name: Format
+        run: nix develop -c cargo fmt --check
+
+      - name: Clippy
+        run: nix develop -c cargo clippy --locked --all-targets -- -D warnings
+
+  windows:
+    name: Windows cross-build
+    runs-on: docker
+    container:
+      image: node:20-bookworm
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Set up toolchain and system libraries
         run: bash .forgejo/scripts/setup-linux.sh
-
-      - name: Format
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --locked
-
-      - name: Build (Linux)
-        run: cargo build --locked --release
 
       - name: Build (Windows, cross)
         run: cargo build --locked --release --target x86_64-pc-windows-gnu

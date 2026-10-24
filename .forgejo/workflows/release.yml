@@ -15,9 +15,12 @@ on:
 
 jobs:
   release:
-    runs-on: fedora_runner0
+    runs-on: docker
+    # Plain Debian (not nixos/nix): release binaries must not depend on /nix/store.
+    container:
+      image: node:20-bookworm
     steps:
-      - uses: https://code.forgejo.org/actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
@@ -100,7 +103,7 @@ jobs:
     if: vars.MACOS_RELEASE == 'true'
     runs-on: macos
     steps:
-      - uses: https://code.forgejo.org/actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Ensure rustup toolchain
         run: |

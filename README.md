@@ -129,9 +129,10 @@ GTK3 for the file picker.
 
 ## CI and releases (Forgejo Actions)
 
-- **`.forgejo/workflows/ci.yml`** runs on every push and pull request. It
-  checks formatting and clippy (`-D warnings`), runs the tests, and builds for
-  Linux and for Windows (cross-compiled).
+- **`.forgejo/workflows/ci.yml`** runs on every push and pull request. One
+  job runs in a `nixos/nix` container: it does `nix build`, which also runs
+  the tests, then fmt and clippy (`-D warnings`) inside `nix develop`. A
+  second job cross-builds for Windows in a Debian container.
 - **`.forgejo/workflows/release.yml`** runs when you push a tag like
   `v0.2.0`. The tag must match `version` in `Cargo.toml`, or the run fails
   before building anything. It runs the tests, builds
@@ -146,12 +147,11 @@ GTK3 for the file picker.
   `syncplay-rs-<tag>-macos-universal.zip`. It's built with Apple's toolchain,
   not Nix, so it runs on any Mac.
 
-The Linux jobs run on the runner labelled `fedora_runner0`. To use a
-different runner, change `runs-on` in both workflow files.
-`.forgejo/scripts/setup-linux.sh` installs the build dependencies with `apt`
-(Debian/Ubuntu containers) or `dnf` (Fedora, including a runner in host mode).
-In host mode, the runner user needs passwordless `sudo` for `dnf`. The runner
-also needs node, which `actions/checkout` uses.
+All Linux jobs use `runs-on: docker`. The Nix job bootstraps Node.js into
+`nixos/nix:latest` for `actions/checkout`, like the dotfiles checks do. The
+release build uses `node:20-bookworm`, so the binaries don't depend on
+`/nix/store`. `.forgejo/scripts/setup-linux.sh` installs the build
+dependencies with `apt`, or with `dnf` on Fedora.
 
 To cut a release:
 
