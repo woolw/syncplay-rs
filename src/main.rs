@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cli;
 mod client;
 mod config;
 mod media;
@@ -15,6 +16,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    let cli = match cli::parse(std::env::args().skip(1)) {
+        cli::Parsed::Run(c) => c,
+        cli::Parsed::Exit(msg) => {
+            print!("{msg}");
+            std::process::exit(if msg.starts_with("error:") { 2 } else { 0 });
+        }
+    };
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -23,12 +32,18 @@ fn main() -> eframe::Result {
     let cfg_path = std::env::var_os("SYNCPLAY_RS_CONFIG")
         .map(Into::into)
         .unwrap_or_else(config::default_config_path);
-    let cfg = match config::Config::load_from(cfg_path) {
+    let mut cfg = match config::Config::load_from(cfg_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Couldn't read Syncplay config, using defaults: {e:#}");
             config::Config::default()
         }
+    };
+
+    cli.apply(&mut cfg);
+    let startup = client::Startup {
+        file: cli.file.clone(),
+        warnings: cli.warnings.clone(),
     };
 
     let view = Arc::new(Mutex::new(view::View::default()));
@@ -69,6 +84,7 @@ fn main() -> eframe::Result {
             let _ = ui_ctx.set(cc.egui_ctx.clone());
             handle.spawn(client::run(
                 cfg.clone(),
+                startup,
                 view.clone(),
                 cc.egui_ctx.clone(),
                 cmd_rx,

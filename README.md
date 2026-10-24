@@ -153,13 +153,33 @@ release build uses `node:20-bookworm`, so the binaries don't depend on
 `/nix/store`. `.forgejo/scripts/setup-linux.sh` installs the build
 dependencies with `apt`, or with `dnf` on Fedora.
 
-To cut a release:
+To cut a release, use the script. It keeps `Cargo.toml`, `Cargo.lock`, the
+flake and the tag at the same version, and runs the tests before tagging:
 
 ```sh
-# bump version in Cargo.toml, then:
-cargo check && git commit -am "Release v0.2.0"
-git tag v0.2.0 && git push && git push --tags
+nix develop -c scripts/release.sh 0.2.0 --push
 ```
+
+`Cargo.toml` is the only place the version is written. The flake reads it,
+`syncplay-rs --version` and the macOS `Info.plist` use it, and the release
+workflow rejects a tag that doesn't match it.
+
+## Command line
+
+The command line matches the official client's common form, so tools like
+ani-cli can launch it:
+
+```sh
+syncplay-rs [options] [file-or-url] [-- mpv-args...]
+syncplay-rs -a syncplay.pl:8999 -n me -r movienight https://example.com/ep1.mp4 -- --force-media-title="Ep 1"
+```
+
+`-a/--host`, `-n/--name`, `-r/--room`, `-p/--password` and `--player-path`
+override `syncplay.ini` for that run only. A file or URL is opened once
+you're connected. It's also added to the room's shared playlist if it isn't
+already there, so others in the room can play it without whatever tool
+launched it. Arguments after `--` go to your own mpv only; others don't get
+your referrer or subtitle options.
 
 ## Using it
 
@@ -201,5 +221,7 @@ SYNCPLAY_TLS_TEST=syncplay.pl:8999 cargo test tls_handshake -- --ignored
 | `src/mpv.rs` | mpv over JSON IPC (Unix socket / Windows named pipe), plus load-failure diagnosis |
 | `src/net.rs` | TCP + STARTTLS (rustls), newline-delimited JSON, reconnect with backoff |
 | `src/config.rs` | `syncplay.ini` reading and minimal in-place writing |
+| `src/cli.rs` | Command line (official-client-compatible `[file] -- [mpv args]`) |
+| `scripts/release.sh` | Version-synced release: bump, check, commit, tag, push |
 | `src/media.rs` | Media-directory file index |
 | `src/app.rs`, `src/view.rs` | egui UI, and the state/commands shared with the core |

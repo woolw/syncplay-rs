@@ -241,6 +241,9 @@ pub struct Core {
     mpv_gen: u64,
     player_starting: bool,
     reload_after_start: bool,
+    /// File/URL from the command line, opened once connected and mpv is up.
+    initial_file: Option<String>,
+    started_at: Instant,
     mpv_events: mpsc::UnboundedSender<(u64, MpvEvent)>,
     mpv_paused: bool,
     mpv_position: f64,
@@ -307,8 +310,16 @@ pub struct Core {
     shutting_down: bool,
 }
 
+/// What the command line asked for at startup.
+#[derive(Default, Clone)]
+pub struct Startup {
+    pub file: Option<String>,
+    pub warnings: Vec<String>,
+}
+
 pub async fn run(
     cfg: Config,
+    startup: Startup,
     view: Arc<Mutex<View>>,
     ctx: eframe::egui::Context,
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
@@ -316,6 +327,10 @@ pub async fn run(
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
     let (mpv_tx, mut mpv_rx) = mpsc::unbounded_channel();
     let mut core = Core::new(cfg, view, ctx, net_tx, mpv_tx);
+    for w in startup.warnings {
+        core.warn(w);
+    }
+    core.initial_file = startup.file;
     core.media.spawn_refresher();
     core.start_player();
     if !core.cfg.name.is_empty() {
@@ -373,6 +388,8 @@ impl Core {
             mpv_gen: 0,
             player_starting: false,
             reload_after_start: false,
+            initial_file: None,
+            started_at: Instant::now(),
             mpv_events,
             mpv_paused: true,
             mpv_position: 0.0,
@@ -1345,6 +1362,47 @@ impl Core {
             }
         }
         self.autoplay_tick();
+        self.try_initial_load();
+    }
+
+    /// Opens the command-line file once mpv is up and the room's playlist
+    /// has arrived (or after a grace period, e.g. when the server is down).
+    fn try_initial_load(&mut self) {
+        if self.initial_file.is_none() || self.mpv.is_none() {
+            return;
+        }
+        let grace_over = self.started_at.elapsed() > Duration::from_secs(8);
+        let room_known = self.logged && self.had_first_playlist_index;
+        if self.net.is_some() && !room_known && !grace_over {
+            return;
+        }
+        let Some(path) = self.initial_file.take() else {
+            return;
+        };
+        let name = if is_url(&path) {
+            path.clone()
+        } else {
+            if !Path::new(&path).is_file() {
+                self.error(format!(
+                    "Can't open '{path}' from the command line: file doesn't exist."
+                ));
+                return;
+            }
+            let name = basename(&path);
+            self.known_paths.insert(name.clone(), PathBuf::from(&path));
+            name
+        };
+        if self.logged && self.shared_playlist_enabled() {
+            if !self.playlist.contains(&name) {
+                let mut new = self.playlist.clone();
+                new.push(name.clone());
+                self.change_playlist(new, None, false, false);
+            }
+        } else if !self.logged {
+            self.warn(format!("Not connected yet, so '{name}' is only playing for you; it wasn't added to the shared playlist."));
+        }
+        // You picked it yourself, so no trust prompt; others still get one.
+        self.open_file(&path, true);
     }
 
     fn update_player_status(&mut self, paused: bool, position: f64) {
@@ -2763,7 +2821,13 @@ mod tests {
         };
         let view = Arc::new(Mutex::new(View::default()));
         let (tx, rx) = mpsc::unbounded_channel();
-        let core = tokio::spawn(run(cfg, view.clone(), eframe::egui::Context::default(), rx));
+        let core = tokio::spawn(run(
+            cfg,
+            Startup::default(),
+            view.clone(),
+            eframe::egui::Context::default(),
+            rx,
+        ));
 
         async fn wait_for(view: &Arc<Mutex<View>>, what: &str, f: impl Fn(&View) -> bool) {
             let start = Instant::now();
