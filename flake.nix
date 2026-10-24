@@ -53,6 +53,7 @@
             rustfmt
             clippy
             rust-analyzer
+            git
           ];
           LD_LIBRARY_PATH =
             lib.makeLibraryPath
