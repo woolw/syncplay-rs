@@ -133,13 +133,22 @@ GTK3 for the file picker.
   job runs in a `nixos/nix` container: it does `nix build`, which also runs
   the tests, then fmt and clippy (`-D warnings`) inside `nix develop`. A
   second job cross-builds for Windows in a Debian container.
-- **`.forgejo/workflows/release.yml`** runs when you push a tag like
-  `v0.2.0`. The tag must match `version` in `Cargo.toml`, or the run fails
-  before building anything. It runs the tests, builds
-  `syncplay-rs-<tag>-x86_64-linux.tar.gz` and
-  `syncplay-rs-<tag>-x86_64-windows.zip`, writes `SHA256SUMS` and a changelog
-  from the commits since the previous tag, and publishes a Forgejo release. It
-  uses the automatic job token, so you don't need a secret.
+- **`.forgejo/workflows/release.yml`** builds
+  `syncplay-rs-<tag>-x86_64-linux.tar.gz`,
+  `syncplay-rs-<tag>-x86_64-windows.zip` and `SHA256SUMS`, then attaches
+  them to the release. It runs in three cases:
+  - You push a tag like `v0.2.0`, for example with `scripts/release.sh`.
+    The release is created with a changelog built from the commits since the
+    previous tag.
+  - You publish a release in the Forgejo web UI. The binaries get attached,
+    and notes you wrote yourself are kept.
+  - You click **Run workflow** under Actions → release and enter an existing
+    tag, for example to add binaries to an older release.
+
+  The tag must match `version` in `Cargo.toml` at that tag. If a release
+  already has its binaries, the run stops early, so overlapping triggers
+  don't build twice. Re-runs replace files with the same name. It uses the
+  automatic job token, so you don't need a secret.
 - **macOS (optional).** Register a `forgejo-runner` on a Mac in host mode
   with the label `macos`. The Mac needs git, node and the Xcode command line
   tools. Then set the repository variable `MACOS_RELEASE=true`. The release
