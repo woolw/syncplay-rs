@@ -13,6 +13,11 @@ on:
   push:
     tags: ['v*']
 
+# The runner ran out of memory (rustc SIGKILLed on the `windows` crate) with
+# cargo's default parallelism while several builds ran at once. Cap it.
+env:
+  CARGO_BUILD_JOBS: '2'
+
 jobs:
   release:
     runs-on: docker

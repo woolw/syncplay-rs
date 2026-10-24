@@ -10,6 +10,11 @@ on:
     branches: ['**']
   pull_request:
 
+# The runner ran out of memory (rustc SIGKILLed on the `windows` crate) with
+# cargo's default parallelism while several builds ran at once. Cap it.
+env:
+  CARGO_BUILD_JOBS: '2'
+
 jobs:
   nix:
     name: Nix build, tests, fmt, clippy
@@ -24,9 +29,14 @@ jobs:
 
       - name: Configure Nix
         run: |
-          echo "experimental-features = nix-command flakes" >> /etc/nix/nix.conf
-          # Builds run inside the job container already.
-          echo "sandbox = false" >> /etc/nix/nix.conf
+          {
+            echo "experimental-features = nix-command flakes"
+            # Builds run inside the job container already.
+            echo "sandbox = false"
+            # Keep memory use bounded (see CARGO_BUILD_JOBS above).
+            echo "max-jobs = 1"
+            echo "cores = 2"
+          } >> /etc/nix/nix.conf
 
       - name: Build package (runs unit tests)
         run: nix build -L .#default
