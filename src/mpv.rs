@@ -485,7 +485,17 @@ fn explain_load_failure(path: &str, file_error: &str, log: &[&str]) -> String {
         }
     }
     let all = log.join("\n").to_lowercase();
-    let hint = if all.contains("404") {
+    let hint = if all.contains("confirm you") && all.contains("not a bot")
+        || all.contains("sign in to confirm")
+    {
+        Some(
+            "YouTube wants a signed-in browser session (bot check). Let yt-dlp use your browser's cookies: add `ytdl-raw-options-append=cookies-from-browser=<browser>` (e.g. brave, firefox) to mpv.conf.",
+        )
+    } else if all.contains("429") || all.contains("too many requests") {
+        Some(
+            "the site is rate-limiting you (HTTP 429). Wait a bit; for YouTube, passing browser cookies to yt-dlp (`ytdl-raw-options-append=cookies-from-browser=<browser>` in mpv.conf) usually avoids it.",
+        )
+    } else if all.contains("404") {
         Some(
             "the server says this file doesn't exist (HTTP 404). The link may be wrong or expired.",
         )
@@ -561,6 +571,17 @@ mod tests {
         let why = explain_load_failure("https://example.com/v.mp4", "loading failed", &rel);
         assert!(why.contains("HTTP 404"), "{why}");
         assert!(!why.contains("yt-dlp isn't installed"), "{why}");
+    }
+
+    #[test]
+    fn youtube_bot_check_hint() {
+        let log = [
+            "[ytdl_hook] ERROR: [youtube] s4utylnQii0: Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser or --cookies for the authentication.",
+            "[ffmpeg] https: HTTP error 429 Too Many Requests",
+        ];
+        let why = explain_load_failure("https://youtu.be/s4utylnQii0", "loading failed", &log);
+        assert!(why.contains("cookies-from-browser"), "{why}");
+        assert!(why.contains("bot check"), "{why}");
     }
 
     #[test]
