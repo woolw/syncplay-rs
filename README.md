@@ -149,12 +149,23 @@ GTK3 for the file picker.
   already has its binaries, the run stops early, so overlapping triggers
   don't build twice. Re-runs replace files with the same name. It uses the
   automatic job token, so you don't need a secret.
-- **macOS (optional).** Register a `forgejo-runner` on a Mac in host mode
-  with the label `macos`. The Mac needs git, node and the Xcode command line
-  tools. Then set the repository variable `MACOS_RELEASE=true`. The release
-  will then also get a universal, ad-hoc signed
-  `syncplay-rs-<tag>-macos-universal.zip`. It's built with Apple's toolchain,
-  not Nix, so it runs on any Mac.
+- **macOS.** Linux runners can't build it, because linking needs Apple's
+  SDK. Either build it by hand on a Mac and attach it to the release:
+
+  ```sh
+  git checkout v0.2.0
+  FORGEJO_TOKEN=<token with write:repository> scripts/build-macos.sh --upload
+  ```
+
+  Run this outside `nix develop`. It uses rustup and Apple's toolchain, so
+  the app runs on any Mac, and it refuses to package a binary that links
+  against `/nix/store`. Without `--upload` it only builds
+  `dist/macos/syncplay-rs-<tag>-macos-universal.zip`, a universal,
+  ad-hoc-signed app.
+
+  Or automate it: register a `forgejo-runner` on a Mac in host mode with
+  the label `macos`, and set the repository variable `MACOS_RELEASE=true`.
+  The release workflow then runs the same script for every release.
 
 All Linux jobs use `runs-on: docker`. The Nix job bootstraps Node.js into
 `nixos/nix:latest` for `actions/checkout`, like the dotfiles checks do. The
@@ -255,6 +266,7 @@ SYNCPLAY_TLS_TEST=syncplay.pl:8999 cargo test tls_handshake -- --ignored
 | `src/config.rs` | `syncplay.ini` reading and minimal in-place writing |
 | `src/media_opts.rs` | Per-file options (subtitles, referrer, ...) shared encrypted between syncplay-rs clients |
 | `src/cli.rs` | Command line (official-client-compatible `[file] -- [mpv args]`) |
+| `scripts/build-macos.sh` | Universal, ad-hoc signed macOS app; `--upload` attaches it to the release |
 | `scripts/release.sh` | Version-synced release: bump, check, commit, tag, push |
 | `src/media.rs` | Media-directory file index |
 | `src/app.rs`, `src/view.rs` | egui UI, and the state/commands shared with the core |

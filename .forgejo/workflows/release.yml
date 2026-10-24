@@ -15,6 +15,8 @@
 # on a Mac in host mode with the label `macos`, give it git, node, python3 and
 # the Xcode command line tools, then set the repository variable
 # MACOS_RELEASE=true (Settings -> Actions -> Variables).
+# Without a Mac runner, build and attach it by hand on a Mac instead:
+#   git checkout v0.2.0 && FORGEJO_TOKEN=... scripts/build-macos.sh --upload
 name: release
 
 on:
@@ -178,58 +180,10 @@ jobs:
           "$HOME/.cargo/bin/rustup" target add aarch64-apple-darwin x86_64-apple-darwin
           echo "$HOME/.cargo/bin" >> "${FORGEJO_PATH:-$GITHUB_PATH}"
 
-      - name: Build universal binary
-        working-directory: src
-        env:
-          # Use Apple's toolchain, not one from a Nix profile, so the binary only
-          # links against system libraries and runs on any Mac.
-          CC: /usr/bin/clang
-          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER: /usr/bin/clang
-          CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER: /usr/bin/clang
-          MACOSX_DEPLOYMENT_TARGET: '11.0'
-        run: |
-          set -euo pipefail
-          cargo build --locked --release --target aarch64-apple-darwin
-          cargo build --locked --release --target x86_64-apple-darwin
-          mkdir -p dist
-          lipo -create -output dist/syncplay-rs \
-            target/aarch64-apple-darwin/release/syncplay-rs \
-            target/x86_64-apple-darwin/release/syncplay-rs
-          if otool -L dist/syncplay-rs | grep -q /nix/store; then
-            echo "::error::Binary links against /nix/store; it wouldn't run on other Macs"
-            otool -L dist/syncplay-rs
-            exit 1
-          fi
-
-      - name: Bundle app
-        working-directory: src
-        run: |
-          set -euo pipefail
-          version="${TAG#v}"
-          app="dist/Syncplay-rs.app/Contents"
-          mkdir -p "$app/MacOS" dist/upload
-          cp dist/syncplay-rs "$app/MacOS/syncplay-rs"
-          cat > "$app/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>Syncplay-rs</string>
-            <key>CFBundleIdentifier</key><string>rs.syncplay.client</string>
-            <key>CFBundleExecutable</key><string>syncplay-rs</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>$version</string>
-            <key>CFBundleVersion</key><string>$version</string>
-            <key>LSMinimumSystemVersion</key><string>11.0</string>
-            <key>NSHighResolutionCapable</key><true/>
-          </dict>
-          </plist>
-          PLIST
-          plutil -lint "$app/Info.plist"
-          # Ad-hoc signature: required on Apple Silicon, no developer account needed.
-          codesign --force --deep --sign - "dist/Syncplay-rs.app"
-          zip_name="syncplay-rs-$TAG-macos-universal.zip"
-          (cd dist && ditto -c -k --keepParent Syncplay-rs.app "upload/$zip_name" && cd upload && shasum -a 256 "$zip_name" > "$zip_name.sha256")
+      # Same script you can run by hand on a Mac (scripts/build-macos.sh), taken
+      # from the workflow's commit and pointed at the tag's sources.
+      - name: Build universal app
+        run: bash scripts/build-macos.sh --src src --out src/dist/upload
 
       - name: Attach to release
         env:
