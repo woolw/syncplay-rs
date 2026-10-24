@@ -1,0 +1,77 @@
+//! Finds playlist filenames inside the configured media search directories.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+#[derive(Clone, Default)]
+pub struct MediaIndex {
+    inner: Arc<RwLock<Index>>,
+}
+
+#[derive(Default)]
+struct Index {
+    dirs: Vec<String>,
+    files: HashMap<String, PathBuf>,
+    scanned: bool,
+}
+
+impl MediaIndex {
+    pub fn new(dirs: Vec<String>) -> Self {
+        let idx = MediaIndex::default();
+        idx.inner.write().unwrap().dirs = dirs;
+        idx
+    }
+
+    pub fn dirs(&self) -> Vec<String> {
+        self.inner.read().unwrap().dirs.clone()
+    }
+
+    pub fn find(&self, filename: &str) -> Option<PathBuf> {
+        self.inner.read().unwrap().files.get(filename).cloned()
+    }
+
+    pub fn has_scanned(&self) -> bool {
+        self.inner.read().unwrap().scanned
+    }
+
+    /// Re-scans in the background every 30s (like Syncplay's folder cache).
+    pub fn spawn_refresher(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let dirs = me.dirs();
+                let files = tokio::task::spawn_blocking(move || scan(&dirs))
+                    .await
+                    .unwrap_or_default();
+                {
+                    let mut i = me.inner.write().unwrap();
+                    i.files = files;
+                    i.scanned = true;
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+    }
+}
+
+fn scan(dirs: &[String]) -> HashMap<String, PathBuf> {
+    let mut files = HashMap::new();
+    for dir in dirs {
+        for entry in walkdir::WalkDir::new(Path::new(dir))
+            .follow_links(true)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                files
+                    .entry(name.to_string())
+                    .or_insert_with(|| entry.path().to_path_buf());
+            }
+        }
+    }
+    files
+}

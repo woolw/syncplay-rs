@@ -1,0 +1,178 @@
+# Push a tag like `v0.2.0` (matching `version` in Cargo.toml) to publish a
+# release with Linux and Windows binaries, plus a macOS app if enabled below.
+#
+# Uses the automatic job token, which has write access to this repository.
+#
+# macOS: Linux runners can't build it. To include it, register a forgejo-runner
+# on a Mac in host mode with the label `macos`, give it git, node and the
+# Xcode command line tools, then set the repository variable
+# MACOS_RELEASE=true (Settings -> Actions -> Variables).
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  release:
+    runs-on: fedora_runner0
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check tag matches Cargo.toml version
+        run: |
+          tag="${FORGEJO_REF_NAME:-$GITHUB_REF_NAME}"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$tag" != "v$version" ]; then
+            echo "::error::Tag $tag doesn't match Cargo.toml version $version (expected v$version). Bump the version or retag."
+            exit 1
+          fi
+
+      - name: Set up toolchain and system libraries
+        run: bash .forgejo/scripts/setup-linux.sh
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build Linux x86_64
+        run: cargo build --locked --release
+
+      - name: Build Windows x86_64
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          tag="${FORGEJO_REF_NAME:-$GITHUB_REF_NAME}"
+          out=dist/release
+          mkdir -p "$out" staging
+
+          lin="syncplay-rs-$tag-x86_64-linux"
+          mkdir -p "staging/$lin"
+          cp target/release/syncplay-rs README.md "staging/$lin/"
+          tar -C staging -czf "$out/$lin.tar.gz" "$lin"
+
+          win="syncplay-rs-$tag-x86_64-windows"
+          mkdir -p "staging/$win"
+          cp target/x86_64-pc-windows-gnu/release/syncplay-rs.exe README.md "staging/$win/"
+          (cd staging && zip -qr "../$out/$win.zip" "$win")
+
+          (cd "$out" && sha256sum -- * > SHA256SUMS)
+          cat "$out/SHA256SUMS"
+
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          tag="${FORGEJO_REF_NAME:-$GITHUB_REF_NAME}"
+          prev="$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)"
+          {
+            echo "## Changes"
+            echo
+            if [ -n "$prev" ]; then
+              git log --no-merges --format='- %s' "$prev..$tag"
+            else
+              git log --no-merges --format='- %s' "$tag"
+            fi
+            echo
+            echo "## Downloads"
+            echo
+            echo "- **Linux x86_64**: \`*-x86_64-linux.tar.gz\`. Needs mpv, plus GTK3, libxkbcommon and Vulkan or GL from your distro. On NixOS, use the flake instead."
+            echo "- **Windows x86_64**: \`*-x86_64-windows.zip\`. Needs mpv on PATH, or set the player path in syncplay.ini."
+            echo "- **macOS**: \`*-macos-universal.zip\`, if this release has it. The app isn't signed, so after unzipping run \`xattr -dr com.apple.quarantine Syncplay-rs.app\`."
+            echo "- **Nix (NixOS / nix-darwin / home-manager)**: see the README."
+            echo
+            echo "Verify downloads against \`SHA256SUMS\`."
+          } > dist/notes.md
+          cat dist/notes.md
+
+      - uses: https://code.forgejo.org/actions/forgejo-release@v2.13.4
+        with:
+          direction: upload
+          release-dir: dist/release
+          release-notes-file: dist/notes.md
+
+  macos:
+    needs: release
+    if: vars.MACOS_RELEASE == 'true'
+    runs-on: macos
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Ensure rustup toolchain
+        run: |
+          if ! command -v rustup >/dev/null && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          "$HOME/.cargo/bin/rustup" target add aarch64-apple-darwin x86_64-apple-darwin
+          echo "$HOME/.cargo/bin" >> "${FORGEJO_PATH:-$GITHUB_PATH}"
+
+      - name: Build universal binary
+        env:
+          # Use Apple's toolchain, not one from a Nix profile, so the binary only
+          # links against system libraries and runs on any Mac.
+          CC: /usr/bin/clang
+          CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER: /usr/bin/clang
+          CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER: /usr/bin/clang
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create -output dist/syncplay-rs \
+            target/aarch64-apple-darwin/release/syncplay-rs \
+            target/x86_64-apple-darwin/release/syncplay-rs
+          if otool -L dist/syncplay-rs | grep -q /nix/store; then
+            echo "::error::Binary links against /nix/store; it wouldn't run on other Macs"
+            otool -L dist/syncplay-rs
+            exit 1
+          fi
+
+      - name: Bundle app
+        run: |
+          set -euo pipefail
+          tag="${FORGEJO_REF_NAME:-$GITHUB_REF_NAME}"
+          version="${tag#v}"
+          app="dist/Syncplay-rs.app/Contents"
+          mkdir -p "$app/MacOS"
+          cp dist/syncplay-rs "$app/MacOS/syncplay-rs"
+          cat > "$app/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Syncplay-rs</string>
+            <key>CFBundleIdentifier</key><string>rs.syncplay.client</string>
+            <key>CFBundleExecutable</key><string>syncplay-rs</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleVersion</key><string>$version</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$app/Info.plist"
+          # Ad-hoc signature: required on Apple Silicon, no developer account needed.
+          codesign --force --deep --sign - "dist/Syncplay-rs.app"
+          zip_name="syncplay-rs-$tag-macos-universal.zip"
+          (cd dist && ditto -c -k --keepParent Syncplay-rs.app "$zip_name" && shasum -a 256 "$zip_name" > "$zip_name.sha256")
+
+      - name: Attach to release
+        env:
+          TOKEN: ${{ forge.token }}
+        run: |
+          set -euo pipefail
+          tag="${FORGEJO_REF_NAME:-$GITHUB_REF_NAME}"
+          api="${FORGEJO_SERVER_URL:-$GITHUB_SERVER_URL}/api/v1/repos/${FORGEJO_REPOSITORY:-$GITHUB_REPOSITORY}"
+          id="$(curl -fsS -H "Authorization: token $TOKEN" "$api/releases/tags/$tag" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+          for f in dist/syncplay-rs-"$tag"-macos-universal.zip dist/syncplay-rs-"$tag"-macos-universal.zip.sha256; do
+            name="$(basename "$f")"
+            echo "Uploading $name to release $id"
+            curl -fsS -X POST -H "Authorization: token $TOKEN" \
+              -F "attachment=@$f" "$api/releases/$id/assets?name=$name" > /dev/null
+          done

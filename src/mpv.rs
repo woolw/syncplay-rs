@@ -1,0 +1,451 @@
+//! Drives mpv over its JSON IPC (Unix socket, or named pipe on Windows).
+//!
+//! Unlike the official client, which only repeats a handful of hard-coded
+//! log lines, every load failure is reported back with mpv's own reason.
+
+use std::collections::VecDeque;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+
+pub enum MpvEvent {
+    /// mpv is up and its IPC connection is ready.
+    Started(Mpv),
+    StartFailed(String),
+    Paused(bool),
+    Position(f64),
+    Duration(f64),
+    Eof(bool),
+    /// A file finished loading. `path` is what we passed to loadfile.
+    FileLoaded {
+        path: String,
+        filename: String,
+        duration: f64,
+    },
+    /// Loading or playback of a file failed.
+    LoadFailed {
+        path: String,
+        reason: String,
+    },
+    Exited(String),
+}
+
+const SEP: &str = "\u{1f}";
+const REQ_FILE_INFO: u64 = 1;
+
+#[derive(Clone)]
+pub struct Mpv {
+    tx: mpsc::UnboundedSender<Value>,
+    /// The path most recently requested via loadfile.
+    current_load: Arc<Mutex<Option<String>>>,
+}
+
+impl Mpv {
+    fn command(&self, args: Value) {
+        let _ = self.tx.send(json!({ "command": args }));
+    }
+
+    pub fn load_file(&self, path: &str) {
+        *self.current_load.lock().unwrap() = Some(path.to_string());
+        self.command(json!(["loadfile", path, "replace"]));
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.command(json!(["set_property", "pause", paused]));
+    }
+
+    pub fn seek(&self, position: f64) {
+        self.command(json!(["set_property", "time-pos", position.max(0.0)]));
+    }
+
+    pub fn set_speed(&self, speed: f64) {
+        self.command(json!(["set_property", "speed", speed]));
+    }
+
+    pub fn osd(&self, text: &str, millis: u64) {
+        self.command(json!(["show-text", text, millis]));
+    }
+
+    pub fn quit(&self) {
+        self.command(json!(["quit"]));
+    }
+}
+
+fn ipc_path() -> String {
+    let id: u64 = rand::random();
+    if cfg!(windows) {
+        format!(r"\\.\pipe\syncplay-rs-{id:x}")
+    } else {
+        std::env::temp_dir()
+            .join(format!("syncplay-rs-{id:x}.sock"))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// When launched from a desktop environment (Finder, Explorer), PATH is
+/// often minimal and mpv's ytdl_hook can't find yt-dlp. Add the usual spots.
+fn augmented_path() -> Option<std::ffi::OsString> {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths: Vec<_> = std::env::split_paths(&current).collect();
+    let extra: &[&str] = if cfg!(target_os = "macos") {
+        &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+    } else if cfg!(unix) {
+        &["/usr/local/bin", "/usr/bin"]
+    } else {
+        &[]
+    };
+    for e in extra {
+        let p = std::path::PathBuf::from(e);
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let local = home.join(".local/bin");
+        if !paths.contains(&local) {
+            paths.push(local);
+        }
+    }
+    std::env::join_paths(paths).ok()
+}
+
+pub async fn spawn(
+    player_path: &str,
+    user_args: &[String],
+    events: mpsc::UnboundedSender<MpvEvent>,
+) -> Result<Mpv> {
+    let ipc = ipc_path();
+    let mut cmd = Command::new(player_path);
+    cmd.arg(format!("--input-ipc-server={ipc}"))
+        .args([
+            "--force-window=yes",
+            "--idle=yes",
+            "--keep-open=always",
+            "--keep-open-pause=yes",
+            "--hr-seek=always",
+            "--input-terminal=no",
+            "--pause=yes",
+            "--title=Syncplay-rs: ${filename}",
+        ])
+        .args(user_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(p) = augmented_path() {
+        cmd.env("PATH", p);
+    }
+    cmd.env_remove("TERM");
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "could not start mpv at '{player_path}' (is it installed and is the player path right?)"
+        )
+    })?;
+
+    let stderr_tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                let mut t = tail.lock().unwrap();
+                t.push_back(l);
+                if t.len() > 15 {
+                    t.pop_front();
+                }
+            }
+        });
+    }
+
+    let stream = connect_ipc(&ipc, &mut child).await?;
+    let (r, mut w) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let current_load = Arc::new(Mutex::new(None));
+    let mpv = Mpv {
+        tx: tx.clone(),
+        current_load: current_load.clone(),
+    };
+
+    tokio::spawn(async move {
+        let debug = std::env::var_os("SYNCPLAY_RS_DEBUG").is_some();
+        while let Some(v) = rx.recv().await {
+            if debug {
+                eprintln!("mpv >> {v}");
+            }
+            if w.write_all(format!("{v}\n").as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    for (i, prop) in ["pause", "time-pos", "duration", "eof-reached"]
+        .iter()
+        .enumerate()
+    {
+        let _ = tx.send(json!({ "command": ["observe_property", i + 10, prop] }));
+    }
+    let _ = tx.send(json!({ "command": ["request_log_messages", "warn"] }));
+
+    tokio::spawn(read_loop(r, tx, events, current_load, child, stderr_tail));
+    Ok(mpv)
+}
+
+#[cfg(unix)]
+async fn connect_ipc(path: &str, child: &mut Child) -> Result<Box<dyn IpcStream>> {
+    // Generous: the first launch of a new mpv.app can be slow while macOS verifies it.
+    for _ in 0..300 {
+        if let Ok(s) = tokio::net::UnixStream::connect(path).await {
+            let _ = std::fs::remove_file(path);
+            return Ok(Box::new(s));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!("mpv exited immediately ({status}). Check the player path and arguments.");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("mpv started but its IPC socket never appeared at {path}")
+}
+
+#[cfg(windows)]
+async fn connect_ipc(path: &str, child: &mut Child) -> Result<Box<dyn IpcStream>> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    // Generous: the first launch of a new mpv.app can be slow while macOS verifies it.
+    for _ in 0..300 {
+        if let Ok(s) = ClientOptions::new().open(path) {
+            return Ok(Box::new(s));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!("mpv exited immediately ({status}). Check the player path and arguments.");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    bail!("mpv started but its IPC pipe never appeared at {path}")
+}
+
+trait IpcStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> IpcStream for T {}
+
+/// Warning/error lines mpv logged since the current load started, used to
+/// explain a failed load.
+#[derive(Default)]
+struct LoadDiagnostics {
+    lines: Vec<String>,
+}
+
+impl LoadDiagnostics {
+    fn push(&mut self, prefix: &str, text: &str) {
+        let line = format!("[{prefix}] {text}");
+        if !text.is_empty() && !self.lines.contains(&line) && self.lines.len() < 200 {
+            self.lines.push(line);
+        }
+    }
+
+    /// The most specific lines: concrete errors first, generic wrappers last.
+    fn relevant(&self) -> Vec<&str> {
+        let generic = |l: &str| {
+            let l = l.to_lowercase();
+            l.contains("unexpected error occurred")
+                || l.contains("opening failed or was aborted")
+                || l.starts_with("[ytdl_hook] stderr:")
+                || l.starts_with("[ytdl_hook] stdout:")
+                || l.starts_with("[ytdl_hook] status:")
+                || l.starts_with("[ytdl_hook] reason:")
+        };
+        let mut specific: Vec<&str> = self
+            .lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| !generic(l))
+            .collect();
+        if specific.is_empty() {
+            specific = self.lines.iter().map(String::as_str).collect();
+        }
+        let n = specific.len();
+        specific.into_iter().skip(n.saturating_sub(3)).collect()
+    }
+}
+
+async fn read_loop(
+    r: tokio::io::ReadHalf<Box<dyn IpcStream>>,
+    tx: mpsc::UnboundedSender<Value>,
+    events: mpsc::UnboundedSender<MpvEvent>,
+    current_load: Arc<Mutex<Option<String>>>,
+    mut child: Child,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+) {
+    let mut lines = BufReader::new(r).lines();
+    let mut diag = LoadDiagnostics::default();
+    let debug = std::env::var_os("SYNCPLAY_RS_DEBUG").is_some();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if debug {
+            eprintln!("mpv << {line}");
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if v.get("request_id").and_then(Value::as_u64) == Some(REQ_FILE_INFO) {
+            if let Some(s) = v["data"].as_str() {
+                let mut parts = s.split(SEP);
+                let path = parts.next().unwrap_or_default().to_string();
+                let filename = parts.next().unwrap_or_default().to_string();
+                let duration = parts.next().and_then(|d| d.parse().ok()).unwrap_or(0.0);
+                let requested = current_load.lock().unwrap().clone();
+                let path = requested.filter(|r| same_load(r, &path)).unwrap_or(path);
+                let _ = events.send(MpvEvent::FileLoaded {
+                    path,
+                    filename,
+                    duration,
+                });
+            }
+            continue;
+        }
+        match v["event"].as_str() {
+            Some("property-change") => {
+                let data = &v["data"];
+                let ev = match v["name"].as_str() {
+                    Some("pause") => data.as_bool().map(MpvEvent::Paused),
+                    Some("time-pos") => data.as_f64().map(MpvEvent::Position),
+                    Some("duration") => data.as_f64().map(MpvEvent::Duration),
+                    Some("eof-reached") => data.as_bool().map(MpvEvent::Eof),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    let _ = events.send(ev);
+                }
+            }
+            Some("start-file") => diag.lines.clear(),
+            Some("file-loaded") => {
+                let text = format!("${{path}}{SEP}${{filename}}{SEP}${{=duration:0}}");
+                let _ = tx
+                    .send(json!({ "command": ["expand-text", text], "request_id": REQ_FILE_INFO }));
+            }
+            Some("end-file") if v["reason"].as_str() == Some("error") => {
+                let path = current_load.lock().unwrap().clone().unwrap_or_default();
+                let file_error = v["file_error"].as_str().unwrap_or("unknown error");
+                let reason = explain_load_failure(&path, file_error, &diag.relevant());
+                let _ = events.send(MpvEvent::LoadFailed { path, reason });
+            }
+            Some("log-message") => {
+                let level = v["level"].as_str().unwrap_or("").to_string();
+                let prefix = v["prefix"].as_str().unwrap_or("").to_string();
+                let text = v["text"].as_str().unwrap_or("").trim().to_string();
+                if matches!(level.as_str(), "error" | "fatal" | "warn") {
+                    diag.push(&prefix, &text);
+                }
+            }
+            _ => {}
+        }
+    }
+    let status = child.wait().await.ok();
+    let tail: Vec<String> = stderr_tail.lock().unwrap().iter().cloned().collect();
+    let mut msg = match status {
+        Some(s) if s.success() => "mpv was closed".to_string(),
+        Some(s) => format!("mpv exited unexpectedly ({s})"),
+        None => "lost connection to mpv".to_string(),
+    };
+    if !tail.is_empty() && !status.is_some_and(|s| s.success()) {
+        msg.push_str(&format!(":\n{}", tail.join("\n")));
+    }
+    let _ = events.send(MpvEvent::Exited(msg));
+}
+
+fn same_load(requested: &str, reported: &str) -> bool {
+    requested == reported || requested.ends_with(reported) || reported.ends_with(requested)
+}
+
+fn explain_load_failure(path: &str, file_error: &str, log: &[&str]) -> String {
+    let mut reason = format!("mpv could not open it ({file_error})");
+    if !log.is_empty() {
+        reason.push_str("\nmpv said:");
+        for l in log {
+            reason.push_str(&format!("\n  {l}"));
+        }
+    }
+    let all = log.join("\n").to_lowercase();
+    let hint = if all.contains("404") {
+        Some(
+            "the server says this file doesn't exist (HTTP 404). The link may be wrong or expired.",
+        )
+    } else if all.contains("403") || all.contains("forbidden") {
+        Some(
+            "the server refused access (HTTP 403). The link may have expired, or need a login/cookies.",
+        )
+    } else if all.contains("401") || all.contains("unauthorized") {
+        Some("the site requires you to log in (HTTP 401).")
+    } else if all.contains("youtube-dl failed: not found")
+        || all.contains("youtube-dl failed: not found or not enough permissions")
+    {
+        Some(
+            "yt-dlp isn't installed or isn't on PATH, so mpv can't resolve site links. Install it (e.g. `brew install yt-dlp`).",
+        )
+    } else if all.contains("too old")
+        || all.contains("please update")
+        || all.contains("unsupported url") && all.contains("youtube")
+    {
+        Some("your yt-dlp is probably outdated. Update it (`yt-dlp -U` or your package manager).")
+    } else if all.contains("unsupported url") {
+        Some("yt-dlp doesn't know how to extract video from this site.")
+    } else if all.contains("certificate") || all.contains("ssl") || all.contains("tls") {
+        Some("there was a TLS/certificate problem talking to the site.")
+    } else if all.contains("resolve")
+        || all.contains("name or service not known")
+        || all.contains("nodename nor servname")
+    {
+        Some(
+            "the site's domain name couldn't be resolved. Check the URL and your internet connection.",
+        )
+    } else if all.contains("timed out") || all.contains("timeout") {
+        Some("the connection timed out.")
+    } else if !crate::trust::is_url(path)
+        && (all.contains("no such file") || file_error.contains("no such file"))
+    {
+        Some("the file doesn't exist at that path anymore.")
+    } else if file_error.contains("unrecognized") || all.contains("failed to recognize file format")
+    {
+        Some("this isn't a media file mpv understands.")
+    } else {
+        None
+    };
+    if let Some(h) = hint {
+        reason.push_str(&format!("\nLikely cause: {h}"));
+    }
+    reason
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_prefer_specific_lines() {
+        let mut d = LoadDiagnostics::default();
+        d.push("ffmpeg", "https: HTTP error 404 Not Found");
+        d.push(
+            "ytdl_hook",
+            "ERROR: [generic] video: Unable to download webpage: HTTP Error 404: Not Found",
+        );
+        d.push("ytdl_hook", "youtube-dl failed: unexpected error occurred");
+        let rel = d.relevant();
+        assert_eq!(rel.len(), 2);
+        let why = explain_load_failure("https://example.com/v.mp4", "loading failed", &rel);
+        assert!(why.contains("HTTP 404"), "{why}");
+        assert!(!why.contains("yt-dlp isn't installed"), "{why}");
+    }
+
+    #[test]
+    fn missing_ytdl_hint() {
+        let why = explain_load_failure(
+            "https://x.com/v",
+            "loading failed",
+            &["[ytdl_hook] youtube-dl failed: not found or not enough permissions"],
+        );
+        assert!(why.contains("yt-dlp isn't installed"), "{why}");
+    }
+}

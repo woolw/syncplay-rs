@@ -1,0 +1,37 @@
+# Lint, test and build on every push and pull request.
+#
+# `runs-on` must match a label of the Forgejo runner (here: fedora_runner0).
+# The runner needs node for actions/checkout; build dependencies are installed
+# by .forgejo/scripts/setup-linux.sh (apt or dnf).
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+jobs:
+  test:
+    runs-on: fedora_runner0
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Set up toolchain and system libraries
+        run: bash .forgejo/scripts/setup-linux.sh
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build (Linux)
+        run: cargo build --locked --release
+
+      - name: Build (Windows, cross)
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
