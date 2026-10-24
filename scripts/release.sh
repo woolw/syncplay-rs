@@ -11,8 +11,13 @@
 # 3. Commits "Release vX.Y.Z", tags vX.Y.Z and pushes both. The release workflow
 #    then builds Linux + Windows and attaches them to the release.
 # 4. On a Mac: attaches the macOS zip to that release. Needs a Forgejo access
-#    token with write:repository scope in FORGEJO_TOKEN or in
-#    ~/.config/syncplay-rs/forgejo-token; without one only this step is skipped.
+#    token with write:repository scope, taken from (first match):
+#      - FORGEJO_TOKEN
+#      - ~/.config/syncplay-rs/forgejo-token
+#      - the macOS Keychain, item "syncplay-rs-forgejo"; store it once with
+#          security add-generic-password -a "$USER" -s syncplay-rs-forgejo -w
+#        (prompts for the token, so it stays out of your shell history)
+#    Without one only this step is skipped.
 #
 # Run it from a normal shell (it enters `nix develop` itself where needed).
 set -euo pipefail
@@ -38,6 +43,10 @@ token="${FORGEJO_TOKEN:-}"
 token_file="${XDG_CONFIG_HOME:-$HOME/.config}/syncplay-rs/forgejo-token"
 if [ -z "$token" ] && [ -r "$token_file" ]; then
   token="$(tr -d '[:space:]' <"$token_file")"
+fi
+if [ -z "$token" ] && [ "$on_mac" = 1 ]; then
+  # Stored with: security add-generic-password -a "$USER" -s syncplay-rs-forgejo -w
+  token="$(security find-generic-password -a "${USER:-$(id -un)}" -s syncplay-rs-forgejo -w 2>/dev/null || true)"
 fi
 
 step "Bumping to $version"
@@ -95,7 +104,7 @@ echo "The release workflow is now building Linux + Windows for $tag."
 if [ -n "$mac_zip" ]; then
   step "Attaching the macOS app"
   if [ -z "$token" ]; then
-    echo "No token (FORGEJO_TOKEN or $token_file), so the macOS app wasn't uploaded."
+    echo "No token (FORGEJO_TOKEN, $token_file or Keychain item syncplay-rs-forgejo), so the macOS app wasn't uploaded."
     echo "Upload it later with: git checkout $tag && FORGEJO_TOKEN=... scripts/build-macos.sh --upload"
     exit 0
   fi

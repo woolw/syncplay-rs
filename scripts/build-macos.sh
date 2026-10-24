@@ -11,7 +11,9 @@
 # so the script refuses to package one.
 #
 # --upload needs a Forgejo access token with write:repository scope
-# (Settings -> Applications -> Access tokens) in FORGEJO_TOKEN, and HEAD must be
+# (Settings -> Applications -> Access tokens), from FORGEJO_TOKEN,
+# ~/.config/syncplay-rs/forgejo-token or the Keychain item "syncplay-rs-forgejo",
+# and HEAD must be
 # the release tag (v<version from Cargo.toml>), so the binary matches the release.
 set -euo pipefail
 
@@ -38,7 +40,15 @@ version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$src/Cargo.toml" | head -1)"
 tag="v$version"
 
 if [ "$upload" = 1 ]; then
-  [ -n "${FORGEJO_TOKEN:-}" ] || die "set FORGEJO_TOKEN to an access token with write:repository scope"
+  # Same lookup as scripts/release.sh: env, token file, then the Keychain.
+  token_file="${XDG_CONFIG_HOME:-$HOME/.config}/syncplay-rs/forgejo-token"
+  if [ -z "${FORGEJO_TOKEN:-}" ] && [ -r "$token_file" ]; then
+    FORGEJO_TOKEN="$(tr -d '[:space:]' <"$token_file")"
+  fi
+  if [ -z "${FORGEJO_TOKEN:-}" ]; then
+    FORGEJO_TOKEN="$(security find-generic-password -a "${USER:-$(id -un)}" -s syncplay-rs-forgejo -w 2>/dev/null || true)"
+  fi
+  [ -n "${FORGEJO_TOKEN:-}" ] || die "no token: set FORGEJO_TOKEN, write it to $token_file, or store it in the Keychain: security add-generic-password -a \"\$USER\" -s syncplay-rs-forgejo -w"
   head_tags="$(git -C "$src" tag --points-at HEAD)"
   printf '%s\n' "$head_tags" | grep -qx "$tag" || die "HEAD isn't tagged $tag; check out the release first: git checkout $tag"
 fi
