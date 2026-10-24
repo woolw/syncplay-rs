@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::config::Config;
 use crate::media::MediaIndex;
+use crate::media_opts::{self, MediaOpts};
 use crate::mpv::{self, Mpv, MpvEvent};
 use crate::net::{self, NetCmd, NetEvent};
 use crate::trust::{self, UrlTrust, is_url};
@@ -117,8 +118,19 @@ fn hash_filesize(size: u64) -> String {
     hex(&sha2::Sha256::digest(size.to_string().as_bytes()))[..12].to_string()
 }
 
+/// The server truncates reported filenames to this many characters.
+const SERVER_FILENAME_LIMIT: usize = 250;
+
 fn same_filename(a: &str, b: &str) -> bool {
     if a == HIDDEN_FILENAME || b == HIDDEN_FILENAME {
+        return true;
+    }
+    let (short, long) = if a.chars().count() <= b.chars().count() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    if short.chars().count() == SERVER_FILENAME_LIMIT && long.starts_with(short) {
         return true;
     }
     let strip_url = is_url(a) ^ is_url(b);
@@ -243,7 +255,27 @@ pub struct Core {
     reload_after_start: bool,
     /// File/URL from the command line, opened once connected and mpv is up.
     initial_file: Option<String>,
+    initial_opts: MediaOpts,
     started_at: Instant,
+    /// Per-entry playback options (key: playlist entry name).
+    media_opts: HashMap<String, MediaOpts>,
+    /// Who shared an entry's options (for the UI); absent = you.
+    media_from: HashMap<String, String>,
+    /// What each other syncplay-rs user in the room currently shares.
+    peers_media: HashMap<String, std::collections::BTreeMap<String, MediaOpts>>,
+    /// Users in the room running syncplay-rs (they may share options).
+    peers_with_media: HashSet<String>,
+    last_advertised: Option<Vec<(String, MediaOpts)>>,
+    /// Entry currently loading/loaded and the subtitles already added to it.
+    loaded_entry: Option<String>,
+    applied_subs: Vec<String>,
+    /// Options the current load was started with.
+    loaded_opts: MediaOpts,
+    /// Entry whose last load failed, so it can be retried if a referrer arrives.
+    failed_entry: Option<String>,
+    /// A remote switch waiting briefly for that entry's shared options.
+    pending_switch: Option<(usize, bool, Option<String>, Instant)>,
+    no_defer_entry: Option<String>,
     mpv_events: mpsc::UnboundedSender<(u64, MpvEvent)>,
     mpv_paused: bool,
     mpv_position: f64,
@@ -314,6 +346,9 @@ pub struct Core {
 #[derive(Default, Clone)]
 pub struct Startup {
     pub file: Option<String>,
+    /// Per-file options for `file` (subtitles, referrer, ...) taken from
+    /// the mpv arguments; shared with other syncplay-rs users in the room.
+    pub media_opts: MediaOpts,
     pub warnings: Vec<String>,
 }
 
@@ -331,6 +366,7 @@ pub async fn run(
         core.warn(w);
     }
     core.initial_file = startup.file;
+    core.initial_opts = startup.media_opts;
     core.media.spawn_refresher();
     core.start_player();
     if !core.cfg.name.is_empty() {
@@ -389,7 +425,19 @@ impl Core {
             player_starting: false,
             reload_after_start: false,
             initial_file: None,
+            initial_opts: MediaOpts::default(),
             started_at: Instant::now(),
+            media_opts: HashMap::new(),
+            media_from: HashMap::new(),
+            peers_media: HashMap::new(),
+            peers_with_media: HashSet::new(),
+            last_advertised: None,
+            loaded_entry: None,
+            applied_subs: Vec::new(),
+            loaded_opts: MediaOpts::default(),
+            failed_entry: None,
+            pending_switch: None,
+            no_defer_entry: None,
             mpv_events,
             mpv_paused: true,
             mpv_position: 0.0,
@@ -587,6 +635,14 @@ impl Core {
                 name: name.clone(),
                 current: self.playlist_index == Some(i),
                 playing: self.my_file.as_ref().is_some_and(|f| &f.name == name),
+                extras: self
+                    .media_opts
+                    .get(name)
+                    .filter(|o| !o.is_empty())
+                    .map(|o| match self.media_from.get(name) {
+                        Some(user) => format!("Shared by {user}: {}", o.describe()),
+                        None => format!("You share: {}", o.shareable().describe()),
+                    }),
                 state: self.item_state(name),
             })
             .collect()
@@ -654,7 +710,7 @@ impl Core {
     }
 
     fn features(&self) -> Value {
-        json!({
+        let f = json!({
             "sharedPlaylists": self.shared_playlist_enabled(),
             "chat": true,
             "uiMode": "GUI",
@@ -663,7 +719,155 @@ impl Core {
             "managedRooms": true,
             "persistentRooms": true,
             "setOthersReadiness": true,
-        })
+            // Lets other syncplay-rs clients know we may share media options.
+            // Only sent in Hello: the official server crashes on later
+            // `Set features` updates, so the options themselves travel with
+            // our `file` info instead (see `send_file`).
+            "syncplayRs": env!("CARGO_PKG_VERSION"),
+        });
+        f
+    }
+
+    /// Entries whose options we should share, most important first: the
+    /// current entry, the next one, then the rest. Skips entries another
+    /// syncplay-rs user in the room already shares identically.
+    fn media_to_share(&self) -> Vec<(String, MediaOpts)> {
+        let mut order: Vec<String> = Vec::new();
+        if let Some(i) = self.playlist_index {
+            order.extend(self.playlist.get(i).cloned());
+            order.extend(self.playlist.get(i + 1).cloned());
+        }
+        order.extend(self.playlist.iter().cloned());
+        order.extend(
+            self.media_opts
+                .keys()
+                .filter(|k| !self.playlist.contains(k))
+                .cloned(),
+        );
+        let mut seen = HashSet::new();
+        order
+            .into_iter()
+            .filter(|e| seen.insert(e.clone()))
+            .filter_map(|e| {
+                let opts = self.media_opts.get(&e)?.shareable();
+                if opts.is_empty() {
+                    return None;
+                }
+                let shared_by_peer = self.peers_media.iter().any(|(user, m)| {
+                    self.users.get(user).is_some_and(|u| u.room == self.room)
+                        && m.get(&e) == Some(&opts)
+                });
+                (!shared_by_peer).then_some((e, opts))
+            })
+            .collect()
+    }
+
+    /// Re-sends our features if what we share changed.
+    fn advertise_media(&mut self) {
+        if !self.logged {
+            return;
+        }
+        let entries = self.media_to_share();
+        let entries = if entries.is_empty() {
+            None
+        } else {
+            Some(entries)
+        };
+        if entries == self.last_advertised {
+            return;
+        }
+        self.last_advertised = entries;
+        // Rides along with our file info; sent now if we're playing something,
+        // otherwise with the next file update.
+        self.send_file();
+    }
+
+    /// Reads the options a peer shares in their file info. Returns true if
+    /// anything was decoded.
+    fn read_peer_media(&mut self, user: &str, file: &Value) -> bool {
+        match file
+            .get(media_opts::FEATURE_KEY)
+            .and_then(Value::as_str)
+            .and_then(|p| media_opts::decode(&self.room, p))
+        {
+            Some(map) => {
+                self.peers_media.insert(user.to_string(), map);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Merges options other syncplay-rs users share; called after each user list.
+    fn absorb_peer_media(&mut self) {
+        let mut learned: Vec<String> = Vec::new();
+        for (user, map) in &self.peers_media {
+            for (entry, opts) in map {
+                if !self.media_opts.contains_key(entry) {
+                    self.media_opts.insert(entry.clone(), opts.clone());
+                    self.media_from.insert(entry.clone(), user.clone());
+                    learned.push(entry.to_string());
+                }
+            }
+        }
+        for entry in learned {
+            self.on_media_learned(&entry);
+        }
+        if let Some((index, reset, by, _)) = self.pending_switch.clone() {
+            let ready = self
+                .playlist
+                .get(index)
+                .is_some_and(|e| self.media_opts.contains_key(e));
+            if ready {
+                self.pending_switch = None;
+                self.no_defer_entry = self.playlist.get(index).cloned();
+                self.switch_to_new_playlist_index(index, reset, by);
+            }
+        }
+        self.advertise_media();
+    }
+
+    /// Options for `entry` just arrived: top up the file that's playing.
+    fn on_media_learned(&mut self, entry: &str) {
+        let Some(opts) = self.media_opts.get(entry).cloned() else {
+            return;
+        };
+        if self.failed_entry.as_deref() == Some(entry) && opts.referrer.is_some() {
+            self.failed_entry = None;
+            self.info(format!(
+                "Retrying '{entry}' with the referrer shared by {}.",
+                self.media_from.get(entry).cloned().unwrap_or_default()
+            ));
+            self.open_file(entry, true);
+            return;
+        }
+        if self.loaded_entry.as_deref() == Some(entry) && self.file_loaded_at.is_some() {
+            self.add_missing_subs(entry, &opts);
+        }
+    }
+
+    fn add_missing_subs(&mut self, entry: &str, opts: &MediaOpts) {
+        let Some(mpv) = self.mpv.clone() else { return };
+        let new: Vec<String> = opts
+            .subs
+            .iter()
+            .filter(|s| !self.applied_subs.contains(s))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let first = self.applied_subs.is_empty();
+        for (i, sub) in new.iter().enumerate() {
+            mpv.sub_add(sub, first && i == 0);
+        }
+        self.applied_subs.extend(new.iter().cloned());
+        let from = self
+            .media_from
+            .get(entry)
+            .map(|u| format!(" shared by {u}"))
+            .unwrap_or_default();
+        self.info(format!("Added {} subtitle track(s){from}.", new.len()));
     }
 
     fn send_hello(&mut self) {
@@ -914,6 +1118,7 @@ impl Core {
                     if let Some(index) = index {
                         self.change_to_playlist_index(index, Some(user.unwrap_or_default()), reset);
                     }
+                    self.advertise_media();
                 }
                 "playlistChange" => {
                     let files: Vec<String> = values["files"]
@@ -940,13 +1145,40 @@ impl Core {
         let Some(users) = users.as_object() else {
             return;
         };
+        let mut media_changed = false;
         for (name, settings) in users {
             let room = settings["room"]["name"].as_str().map(str::to_string);
             let file = settings.get("file").and_then(FileInfo::from_value);
+            if name != &self.username
+                && room.as_deref().unwrap_or("") == self.room
+                && let Some(f) = settings.get("file")
+            {
+                media_changed |= self.read_peer_media(name, f);
+                // Whoever made a pending selection just loaded it: their
+                // options (if any) are in this update, so stop waiting.
+                let resolves = match (&self.pending_switch, &file) {
+                    (Some((index, _, Some(by), _)), Some(fi)) => {
+                        by == name
+                            && self
+                                .playlist
+                                .get(*index)
+                                .is_some_and(|e| same_filename(e, &fi.name))
+                    }
+                    _ => false,
+                };
+                if resolves && let Some((index, reset, by, _)) = self.pending_switch.take() {
+                    self.no_defer_entry = self.playlist.get(index).cloned();
+                    self.absorb_peer_media();
+                    self.switch_to_new_playlist_index(index, reset, by);
+                }
+            }
             if let Some(event) = settings.get("event") {
                 if event.get("joined").is_some() {
                     if name != &self.username {
                         let room = room.clone().unwrap_or_default();
+                        if room == self.room && event["features"].get("syncplayRs").is_some() {
+                            self.peers_with_media.insert(name.clone());
+                        }
                         if room == self.room {
                             self.notify(format!("{name} has joined the room"));
                         } else {
@@ -966,6 +1198,8 @@ impl Core {
                     if in_my_room {
                         self.on_disconnect();
                     }
+                    self.peers_media.remove(name);
+                    self.peers_with_media.remove(name);
                     if self.users.remove(name).is_some() {
                         if in_my_room {
                             self.notify(format!("{name} has left"));
@@ -1012,6 +1246,9 @@ impl Core {
             }
             self.check_file_mismatch(name);
         }
+        if media_changed {
+            self.absorb_peer_media();
+        }
     }
 
     fn check_file_mismatch(&mut self, name: &str) {
@@ -1031,6 +1268,8 @@ impl Core {
 
     fn handle_list(&mut self, list: &Value) {
         self.users.clear();
+        self.peers_media.clear();
+        self.peers_with_media.clear();
         let Some(rooms) = list.as_object() else {
             return;
         };
@@ -1047,6 +1286,15 @@ impl Core {
                     self.my_ready = ready;
                     continue;
                 }
+                if room == &self.room {
+                    let features = &info["features"];
+                    if features.get("syncplayRs").is_some() {
+                        self.peers_with_media.insert(name.clone());
+                    }
+                    if let Some(f) = info.get("file") {
+                        self.read_peer_media(name, f);
+                    }
+                }
                 self.users.insert(
                     name.clone(),
                     User {
@@ -1058,6 +1306,7 @@ impl Core {
                 );
             }
         }
+        self.absorb_peer_media();
     }
 
     fn handle_state(&mut self, state: &Value) {
@@ -1363,6 +1612,13 @@ impl Core {
         }
         self.autoplay_tick();
         self.try_initial_load();
+        if let Some((index, reset, by, deadline)) = self.pending_switch.clone()
+            && Instant::now() >= deadline
+        {
+            self.pending_switch = None;
+            self.no_defer_entry = self.playlist.get(index).cloned();
+            self.switch_to_new_playlist_index(index, reset, by);
+        }
     }
 
     /// Opens the command-line file once mpv is up and the room's playlist
@@ -1392,6 +1648,14 @@ impl Core {
             self.known_paths.insert(name.clone(), PathBuf::from(&path));
             name
         };
+        let opts = std::mem::take(&mut self.initial_opts);
+        if !opts.is_empty() {
+            self.media_opts.insert(name.clone(), opts);
+            self.media_from.remove(&name);
+            // Advertise before the playlist change, so peers fetching the
+            // user list in response already see the options.
+            self.advertise_media();
+        }
         if self.logged && self.shared_playlist_enabled() {
             if !self.playlist.contains(&name) {
                 let mut new = self.playlist.clone();
@@ -1651,6 +1915,9 @@ impl Core {
     }
 
     fn set_room(&mut self, room: &str) {
+        self.peers_media.clear();
+        self.peers_with_media.clear();
+        self.last_advertised = None;
         let parts: Vec<&str> = room.split(':').collect();
         let mut room = room.to_string();
         if room.starts_with('+') && parts.len() > 2 {
@@ -1848,9 +2115,16 @@ impl Core {
             return;
         }
         if let Some(f) = &self.my_file {
-            self.send_set(
-                json!({ "file": { "name": f.name, "duration": f.duration, "size": f.size } }),
-            );
+            let mut file = json!({ "name": f.name, "duration": f.duration, "size": f.size });
+            // Only in raw filename mode: the options reveal the URLs.
+            let raw_names = self.cfg.filename_privacy_mode == "SendRaw";
+            if raw_names
+                && let Some(entries) = &self.last_advertised
+                && let Some(payload) = media_opts::encode(&self.room, entries)
+            {
+                file[media_opts::FEATURE_KEY] = json!(payload);
+            }
+            self.send_set(json!({ "file": file }));
             self.send(json!({ "List": null }));
         }
     }
@@ -1901,7 +2175,16 @@ impl Core {
         self.last_playlist_index_change = Instant::now();
         self.mpv_loading = true;
         self.file_loaded_at = None;
-        mpv.load_file(path);
+        let entry = if is_url(path) {
+            path.to_string()
+        } else {
+            basename(path)
+        };
+        let opts = self.media_opts.get(&entry).cloned().unwrap_or_default();
+        mpv.load_file(path, &opts);
+        self.loaded_entry = Some(entry);
+        self.loaded_opts = opts;
+        self.applied_subs.clear();
         if reset_position {
             let mut t = Instant::now();
             if is_url(path) {
@@ -1961,7 +2244,13 @@ impl Core {
             } => {
                 self.mpv_loading = false;
                 self.file_loaded_at = Some(Instant::now());
+                self.failed_entry = None;
                 self.update_file(filename, duration, path);
+                if let Some(entry) = self.loaded_entry.clone()
+                    && let Some(opts) = self.media_opts.get(&entry).cloned()
+                {
+                    self.add_missing_subs(&entry, &opts);
+                }
                 if !self.recently_reset() {
                     let gp = self.get_global_position();
                     self.player_seek(gp);
@@ -1970,9 +2259,38 @@ impl Core {
                 self.mpv_paused = !gp;
                 self.player_set_paused(gp);
             }
+            MpvEvent::SubAddFailed { url, error } => {
+                self.error(format!(
+                    "Couldn't load subtitles from {url}: mpv says '{error}'."
+                ));
+            }
             MpvEvent::LoadFailed { path, reason } => {
                 self.mpv_loading = false;
-                let shown = if is_url(&path) { path } else { basename(&path) };
+                self.failed_entry = self.loaded_entry.clone();
+                let shown = if is_url(&path) {
+                    path.clone()
+                } else {
+                    basename(&path)
+                };
+                // Shared options (e.g. a referrer) may have arrived while this
+                // load was in flight: retry once with them instead of failing.
+                if let Some(entry) = self.loaded_entry.clone()
+                    && let Some(opts) = self.media_opts.get(&entry).cloned()
+                    && opts != self.loaded_opts
+                    && opts.referrer.is_some()
+                {
+                    let from = self
+                        .media_from
+                        .get(&entry)
+                        .cloned()
+                        .unwrap_or_else(|| "you".into());
+                    self.info(format!(
+                        "'{shown}' failed without the referrer shared by {from}; retrying with it."
+                    ));
+                    self.failed_entry = None;
+                    self.open_file(&path, true);
+                    return;
+                }
                 self.error(format!("Couldn't play '{shown}': {reason}"));
             }
             MpvEvent::Started(m) => {
@@ -1996,12 +2314,24 @@ impl Core {
                 self.reload_after_start = false;
                 self.error(format!("Couldn't start mpv: {e}"));
             }
-            MpvEvent::Exited(msg) => {
+            MpvEvent::Exited {
+                message,
+                closed_by_user,
+            } => {
                 self.mpv = None;
                 self.mpv_loading = false;
                 self.file_loaded_at = None;
-                if !self.shutting_down {
-                    self.error(format!("{msg}. Press 'Restart mpv' to open it again."));
+                if self.shutting_down {
+                    return;
+                }
+                if closed_by_user {
+                    // Like the official client: closing the player ends the
+                    // session (tools like ani-cli start a new one per episode).
+                    self.info("mpv was closed, so syncplay-rs is closing too.".into());
+                    self.ctx
+                        .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                } else {
+                    self.error(format!("{message}. Press 'Restart mpv' to open it again."));
                 }
             }
         }
@@ -2164,6 +2494,12 @@ impl Core {
         };
         self.queued_index_filename = Some(filename.clone());
         self.last_playlist_index_change = Instant::now();
+        if self.mpv.is_none() && self.player_starting {
+            // Happens when joining a room before mpv is up: open it once ready.
+            self.reload_after_start = true;
+            self.info(format!("Will open '{filename}' as soon as mpv is ready."));
+            return;
+        }
         if self.mpv.is_none() {
             self.error(format!(
                 "Can't switch to '{filename}': mpv isn't running. Use 'Restart mpv'."
@@ -2171,6 +2507,23 @@ impl Core {
             return;
         }
         if is_url(&filename) {
+            // Another syncplay-rs user picked it: wait (max 4s) for their file
+            // update, which carries the entry's subtitles/referrer.
+            let defer = by
+                .as_ref()
+                .is_some_and(|u| self.peers_with_media.contains(u))
+                && !self.media_opts.contains_key(&filename)
+                && self.no_defer_entry.as_deref() != Some(filename.as_str());
+            if defer {
+                self.pending_switch = Some((
+                    index,
+                    reset_position,
+                    by,
+                    Instant::now() + Duration::from_secs(4),
+                ));
+                return;
+            }
+            self.no_defer_entry = None;
             let trust = self.trust(&filename);
             if trust.is_trusted() {
                 self.open_file(&filename, reset_position);
@@ -2369,6 +2722,9 @@ impl Core {
             }
             return;
         }
+        self.media_opts
+            .retain(|k, _| files.contains(k) || self.loaded_entry.as_deref() == Some(k.as_str()));
+        self.media_from.retain(|k, _| files.contains(k));
         let new_index = if reset_index {
             0
         } else {
@@ -2407,6 +2763,7 @@ impl Core {
                 unplayable.join("\n")
             ));
         }
+        self.advertise_media();
     }
 
     fn add_to_playlist(&mut self, items: Vec<String>) {
@@ -2782,6 +3139,19 @@ mod tests {
     }
 
     #[test]
+    fn truncated_server_names_match() {
+        let long = format!("https://cdn.example/p?t={}", "x".repeat(600));
+        let truncated: String = long.chars().take(SERVER_FILENAME_LIMIT).collect();
+        assert!(same_filename(&long, &truncated));
+        assert!(same_filename(&truncated, &long));
+        let other: String = format!("https://cdn.example/p?t={}", "y".repeat(600))
+            .chars()
+            .take(SERVER_FILENAME_LIMIT)
+            .collect();
+        assert!(!same_filename(&long, &other));
+    }
+
+    #[test]
     fn percent() {
         assert_eq!(percent_decode("a%20b%zz%4"), "a b%zz%4");
     }
@@ -3031,5 +3401,245 @@ mod tests {
         tx.send(Cmd::Shutdown).unwrap();
         let _ = core.await;
         let _ = std::fs::remove_file(&ini);
+    }
+
+    /// Two syncplay-rs clients + a "CDN" that demands a Referer: the friend
+    /// must get the video (with the shared referrer) and the shared subtitles
+    /// without having been given anything but the playlist entry.
+    /// `SYNCPLAY_TEST_SERVER=127.0.0.1:18999 SYNCPLAY_TEST_MEDIA=/dir/with/test.mp4 cargo test live_shared -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_shared_media_options_reach_friend() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = std::env::var("SYNCPLAY_TEST_SERVER").expect("SYNCPLAY_TEST_SERVER");
+        let media = std::env::var("SYNCPLAY_TEST_MEDIA").expect("SYNCPLAY_TEST_MEDIA");
+        let (host, port) = server.rsplit_once(':').unwrap();
+        let video_bytes = Arc::new(std::fs::read(Path::new(&media).join("test.mp4")).unwrap());
+        const REFERER: &str = "https://ref.example/";
+        const VTT: &str = "WEBVTT\n\n00:00.000 --> 00:30.000\nhello from shared subs\n";
+
+        // Strict "CDN": 403 for the video unless the Referer matches.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn = listener.local_addr().unwrap();
+        let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (hits2, video2) = (hits.clone(), video_bytes.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let (hits, video) = (hits2.clone(), video2.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut req = Vec::new();
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                    }
+                    let req = String::from_utf8_lossy(&req).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let referer = req
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("Referer: ")
+                                .or_else(|| l.strip_prefix("referer: "))
+                        })
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let (status, ctype, body): (&str, &str, Vec<u8>) = match path.as_str() {
+                        "/video.mp4" if referer == REFERER => {
+                            ("200 OK", "video/mp4", (*video).clone())
+                        }
+                        "/video.mp4" => ("403 Forbidden", "text/plain", b"no referer".to_vec()),
+                        "/sub.vtt" => ("200 OK", "text/vtt", VTT.as_bytes().to_vec()),
+                        _ => ("404 Not Found", "text/plain", b"nope".to_vec()),
+                    };
+                    hits.lock()
+                        .unwrap()
+                        .push(format!("{path} {status} referer={referer}"));
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    if !req.starts_with("HEAD") {
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let video_url = format!("http://{cdn}/video.mp4");
+        let sub_url = format!("http://{cdn}/sub.vtt");
+        let room = format!("share-{}", rand::random::<u32>());
+        let mk_cfg = |name: &str| {
+            let ini = std::env::temp_dir().join(format!(
+                "syncplay-rs-test-{name}-{}.ini",
+                rand::random::<u32>()
+            ));
+            std::fs::write(&ini, "").unwrap();
+            Config {
+                path: ini,
+                host: host.into(),
+                port: port.parse().unwrap(),
+                name: name.into(),
+                room: room.clone(),
+                player_path: "mpv".into(),
+                player_args: vec![
+                    "--force-window=no".into(),
+                    "--vo=null".into(),
+                    "--ao=null".into(),
+                ],
+                trusted_domains: vec!["127.0.0.1".into()],
+                ..Config::default()
+            }
+        };
+
+        async fn wait_for(view: &Arc<Mutex<View>>, what: &str, f: impl Fn(&View) -> bool) {
+            for _ in 0..300 {
+                if f(&view.lock().unwrap()) {
+                    eprintln!("  ok: {what}");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            for l in &view.lock().unwrap().log {
+                eprintln!("[{}] {:?} {}", l.time, l.kind, l.text);
+            }
+            panic!("timed out waiting for: {what}");
+        }
+
+        // The friend joins first and has nothing but the room.
+        let friend_view = Arc::new(Mutex::new(View::default()));
+        let (ftx, frx) = mpsc::unbounded_channel();
+        let friend = tokio::spawn(run(
+            mk_cfg("friend"),
+            Startup::default(),
+            friend_view.clone(),
+            eframe::egui::Context::default(),
+            frx,
+        ));
+        wait_for(&friend_view, "friend connected", |v| v.connected).await;
+
+        // alice opens it the way ani-cli does: URL + per-file mpv options.
+        let args: Vec<String> = vec![
+            format!("--sub-file={sub_url}"),
+            format!("--referrer={REFERER}"),
+            "--force-media-title=Show Episode 1".into(),
+        ];
+        let (opts, _rest, warnings) = MediaOpts::extract_from_args(&args);
+        assert!(warnings.is_empty());
+        let alice_view = Arc::new(Mutex::new(View::default()));
+        let (atx, arx) = mpsc::unbounded_channel();
+        let alice = tokio::spawn(run(
+            mk_cfg("alice"),
+            Startup {
+                file: Some(video_url.clone()),
+                media_opts: opts,
+                warnings: vec![],
+            },
+            alice_view.clone(),
+            eframe::egui::Context::default(),
+            arx,
+        ));
+        wait_for(&alice_view, "alice playing", |v| {
+            v.now_playing.as_deref() == Some(video_url.as_str())
+        })
+        .await;
+        wait_for(&friend_view, "friend playing alice's link", |v| {
+            v.now_playing.as_deref() == Some(video_url.as_str())
+        })
+        .await;
+        wait_for(&friend_view, "friend got alice's subtitles", |v| {
+            v.log
+                .iter()
+                .any(|l| l.text.contains("subtitle track(s) shared by alice"))
+        })
+        .await;
+        {
+            let v = friend_view.lock().unwrap();
+            let row = v.playlist.iter().find(|r| r.name == video_url).unwrap();
+            assert!(
+                row.extras
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Shared by alice") && e.contains("referrer")),
+                "{:?}",
+                row.extras
+            );
+            assert!(
+                !v.log.iter().any(|l| l.kind == LogKind::Error),
+                "friend logged errors"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let hits_all = hits.clone();
+        fn hits_after(all: &Arc<Mutex<Vec<String>>>, n: usize) -> Vec<String> {
+            all.lock().unwrap()[n..].to_vec()
+        }
+        let hits = hits.lock().unwrap().clone();
+        for h in &hits {
+            eprintln!("  cdn: {h}");
+        }
+        let ok_video = hits
+            .iter()
+            .filter(|h| h.starts_with("/video.mp4 200"))
+            .count();
+        let subs = hits
+            .iter()
+            .filter(|h| h.starts_with("/sub.vtt 200"))
+            .count();
+        assert!(
+            ok_video >= 2,
+            "both clients should fetch the video with the referrer"
+        );
+        assert!(subs >= 2, "both clients should fetch the subtitles");
+        assert!(
+            !hits.iter().any(|h| h.contains("403")),
+            "nobody should hit the CDN without the referrer"
+        );
+
+        // A latecomer joins after playback started: options come via the user list.
+        let late_view = Arc::new(Mutex::new(View::default()));
+        let (ltx, lrx) = mpsc::unbounded_channel();
+        let late = tokio::spawn(run(
+            mk_cfg("late"),
+            Startup::default(),
+            late_view.clone(),
+            eframe::egui::Context::default(),
+            lrx,
+        ));
+        wait_for(&late_view, "latecomer playing alice's link", |v| {
+            v.now_playing.as_deref() == Some(video_url.as_str())
+        })
+        .await;
+        wait_for(&late_view, "latecomer got the subtitles", |v| {
+            v.log
+                .iter()
+                .any(|l| l.text.contains("subtitle track(s) shared by"))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let late_hits = hits_after(&hits_all, hits.len());
+        eprintln!("  latecomer cdn hits: {late_hits:?}");
+        assert!(
+            late_hits.iter().any(|h| h.starts_with("/video.mp4 200")),
+            "latecomer must get the video with the referrer"
+        );
+        assert!(
+            late_hits.iter().any(|h| h.starts_with("/sub.vtt 200")),
+            "latecomer must get the subtitles"
+        );
+
+        let _ = atx.send(Cmd::Shutdown);
+        let _ = ftx.send(Cmd::Shutdown);
+        let _ = ltx.send(Cmd::Shutdown);
+        let _ = alice.await;
+        let _ = friend.await;
+        let _ = late.await;
     }
 }

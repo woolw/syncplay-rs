@@ -380,7 +380,12 @@ impl App {
                     ),
                     ItemState::Blocked(why) => ("⚠ ", Some(RED), format!("Can't be played: {why}")),
                 };
-                let mut text = RichText::new(format!("{marker}{icon}{}", item.name));
+                let cc = if item.extras.is_some() { "[CC] " } else { "" };
+                let tip = match &item.extras {
+                    Some(extras) => format!("{tip}\n{extras}"),
+                    None => tip,
+                };
+                let mut text = RichText::new(format!("{marker}{icon}{cc}{}", item.name));
                 if let Some(c) = color {
                     text = text.color(c);
                 }

@@ -6,6 +6,7 @@ mod cli;
 mod client;
 mod config;
 mod media;
+mod media_opts;
 mod mpv;
 mod net;
 mod trust;
@@ -40,10 +41,22 @@ fn main() -> eframe::Result {
         }
     };
 
+    let mut cli = cli;
+    let mut warnings = std::mem::take(&mut cli.warnings);
+    let mut initial_opts = media_opts::MediaOpts::default();
+    if cli.file.is_some() {
+        // Per-file options (subtitles, referrer, title) belong to that file and
+        // get shared with the room, rather than applying to everything mpv plays.
+        let (opts, rest, w) = media_opts::MediaOpts::extract_from_args(&cli.player_args);
+        initial_opts = opts;
+        cli.player_args = rest;
+        warnings.extend(w);
+    }
     cli.apply(&mut cfg);
     let startup = client::Startup {
         file: cli.file.clone(),
-        warnings: cli.warnings.clone(),
+        media_opts: initial_opts,
+        warnings,
     };
 
     let view = Arc::new(Mutex::new(view::View::default()));

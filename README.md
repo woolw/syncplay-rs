@@ -178,8 +178,31 @@ syncplay-rs -a syncplay.pl:8999 -n me -r movienight https://example.com/ep1.mp4 
 override `syncplay.ini` for that run only. A file or URL is opened once
 you're connected. It's also added to the room's shared playlist if it isn't
 already there, so others in the room can play it without whatever tool
-launched it. Arguments after `--` go to your own mpv only; others don't get
-your referrer or subtitle options.
+launched it.
+
+### Shared subtitles, referrer and title
+
+Some mpv arguments after `--` belong to that one file: `--sub-file=<url>`,
+`--referrer=`, `--user-agent=` and `--force-media-title=`. syncplay-rs
+applies them only to that file and shares them with other syncplay-rs users
+in the room. A friend who double-clicks the entry, or joins later, gets the
+same subtitles and referrer. A stream that answers 403 without the referrer
+plays for them too. Entries with shared options show `[CC]` in the
+playlist, and hovering shows the details.
+
+- **Official clients** in the room still see a normal URL and play it as
+  before, without the extras.
+- **Encrypted:** the options are encrypted with a key derived from the room
+  name, because servers that don't isolate rooms broadcast this information
+  to every user.
+- **Not shared:** local subtitle files never leave your machine. Nothing is
+  shared when `filenamePrivacyMode` hides or hashes filenames, because the
+  options would reveal the link.
+- **Size limit:** only the current and next entries are shared, which keeps
+  every message well under the 16 KiB line limit of official clients.
+
+Like the official client, syncplay-rs exits when you close mpv. If mpv
+crashes, the app stays open with a **Restart mpv** button.
 
 ## Using it
 
@@ -221,6 +244,7 @@ SYNCPLAY_TLS_TEST=syncplay.pl:8999 cargo test tls_handshake -- --ignored
 | `src/mpv.rs` | mpv over JSON IPC (Unix socket / Windows named pipe), plus load-failure diagnosis |
 | `src/net.rs` | TCP + STARTTLS (rustls), newline-delimited JSON, reconnect with backoff |
 | `src/config.rs` | `syncplay.ini` reading and minimal in-place writing |
+| `src/media_opts.rs` | Per-file options (subtitles, referrer, ...) shared encrypted between syncplay-rs clients |
 | `src/cli.rs` | Command line (official-client-compatible `[file] -- [mpv args]`) |
 | `scripts/release.sh` | Version-synced release: bump, check, commit, tag, push |
 | `src/media.rs` | Media-directory file index |

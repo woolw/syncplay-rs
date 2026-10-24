@@ -47,6 +47,8 @@ pub struct PlaylistRow {
     pub current: bool,
     pub playing: bool,
     pub state: ItemState,
+    /// Shared playback options (subtitles, referrer, ...), described.
+    pub extras: Option<String>,
 }
 
 #[derive(Clone, Debug)]

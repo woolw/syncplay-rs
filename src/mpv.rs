@@ -3,7 +3,7 @@
 //! Unlike the official client, which only repeats a handful of hard-coded
 //! log lines, every load failure is reported back with mpv's own reason.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
+
+use crate::media_opts::MediaOpts;
 
 pub enum MpvEvent {
     /// mpv is up and its IPC connection is ready.
@@ -33,17 +35,50 @@ pub enum MpvEvent {
         path: String,
         reason: String,
     },
-    Exited(String),
+    /// A subtitle couldn't be added (bad URL, server refused, ...).
+    SubAddFailed {
+        url: String,
+        error: String,
+    },
+    /// mpv is gone. `closed_by_user` = it quit normally (window closed).
+    Exited {
+        message: String,
+        closed_by_user: bool,
+    },
 }
 
 const SEP: &str = "\u{1f}";
 const REQ_FILE_INFO: u64 = 1;
+const REQ_VERSION: u64 = 2;
+const REQ_SUB_ADD_FIRST: u64 = 1000;
+
+/// State shared between command senders and the IPC reader.
+#[derive(Default)]
+struct IpcState {
+    /// (major, minor) from `mpv-version`, once known.
+    version: Option<(u32, u32)>,
+    sub_requests: HashMap<u64, String>,
+    next_request: u64,
+}
+
+/// mpv's `%len%value` quoting for option-list values (handles commas etc.).
+fn quote_opt(value: &str) -> String {
+    format!("%{}%{}", value.len(), value)
+}
+
+fn parse_version(s: &str) -> Option<(u32, u32)> {
+    // e.g. "mpv 0.41.0", "mpv v0.38.0-dirty"
+    let v = s.split_whitespace().nth(1)?.trim_start_matches('v');
+    let mut it = v.split(['.', '-', '+']);
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+}
 
 #[derive(Clone)]
 pub struct Mpv {
     tx: mpsc::UnboundedSender<Value>,
     /// The path most recently requested via loadfile.
     current_load: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<IpcState>>,
 }
 
 impl Mpv {
@@ -51,9 +86,54 @@ impl Mpv {
         let _ = self.tx.send(json!({ "command": args }));
     }
 
-    pub fn load_file(&self, path: &str) {
+    /// Loads `path`, applying `opts` to this file only (mpv resets
+    /// per-file options when the next file starts). Subtitles are added
+    /// separately with `sub_add` once the file is loaded.
+    pub fn load_file(&self, path: &str, opts: &MediaOpts) {
         *self.current_load.lock().unwrap() = Some(path.to_string());
-        self.command(json!(["loadfile", path, "replace"]));
+        let mut per_file = Vec::new();
+        if let Some(r) = &opts.referrer {
+            per_file.push(format!("referrer={}", quote_opt(r)));
+        }
+        if let Some(ua) = &opts.user_agent {
+            per_file.push(format!("user-agent={}", quote_opt(ua)));
+        }
+        if let Some(t) = &opts.title {
+            per_file.push(format!("force-media-title={}", quote_opt(t)));
+        }
+        if per_file.is_empty() {
+            self.command(json!(["loadfile", path, "replace"]));
+            return;
+        }
+        let options = per_file.join(",");
+        // mpv 0.38 inserted an `index` argument before the options.
+        let old_api = self
+            .state
+            .lock()
+            .unwrap()
+            .version
+            .is_some_and(|v| v < (0, 38));
+        if old_api {
+            self.command(json!(["loadfile", path, "replace", options]));
+        } else {
+            self.command(json!(["loadfile", path, "replace", -1, options]));
+        }
+    }
+
+    /// Adds an external subtitle (URL or path) to the current file.
+    /// Failures come back as `MpvEvent::SubAddFailed`.
+    pub fn sub_add(&self, url: &str, select: bool) {
+        let id = {
+            let mut st = self.state.lock().unwrap();
+            let id = REQ_SUB_ADD_FIRST + st.next_request;
+            st.next_request += 1;
+            st.sub_requests.insert(id, url.to_string());
+            id
+        };
+        let flag = if select { "select" } else { "auto" };
+        let _ = self
+            .tx
+            .send(json!({ "command": ["sub-add", url, flag], "request_id": id }));
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -168,9 +248,11 @@ pub async fn spawn(
     let (r, mut w) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let current_load = Arc::new(Mutex::new(None));
+    let state = Arc::new(Mutex::new(IpcState::default()));
     let mpv = Mpv {
         tx: tx.clone(),
         current_load: current_load.clone(),
+        state: state.clone(),
     };
 
     tokio::spawn(async move {
@@ -192,8 +274,18 @@ pub async fn spawn(
         let _ = tx.send(json!({ "command": ["observe_property", i + 10, prop] }));
     }
     let _ = tx.send(json!({ "command": ["request_log_messages", "warn"] }));
+    let _ =
+        tx.send(json!({ "command": ["get_property", "mpv-version"], "request_id": REQ_VERSION }));
 
-    tokio::spawn(read_loop(r, tx, events, current_load, child, stderr_tail));
+    tokio::spawn(read_loop(
+        r,
+        tx,
+        events,
+        current_load,
+        state,
+        child,
+        stderr_tail,
+    ));
     Ok(mpv)
 }
 
@@ -277,6 +369,7 @@ async fn read_loop(
     tx: mpsc::UnboundedSender<Value>,
     events: mpsc::UnboundedSender<MpvEvent>,
     current_load: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<IpcState>>,
     mut child: Child,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 ) {
@@ -290,6 +383,25 @@ async fn read_loop(
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        match v.get("request_id").and_then(Value::as_u64) {
+            Some(REQ_VERSION) => {
+                let version = v["data"].as_str().and_then(parse_version);
+                state.lock().unwrap().version = version;
+                continue;
+            }
+            Some(id) if id >= REQ_SUB_ADD_FIRST => {
+                let url = state.lock().unwrap().sub_requests.remove(&id);
+                let error = v["error"].as_str().unwrap_or("success");
+                if let (Some(url), false) = (url, error == "success") {
+                    let _ = events.send(MpvEvent::SubAddFailed {
+                        url,
+                        error: error.to_string(),
+                    });
+                }
+                continue;
+            }
+            _ => {}
+        }
         if v.get("request_id").and_then(Value::as_u64) == Some(REQ_FILE_INFO) {
             if let Some(s) = v["data"].as_str() {
                 let mut parts = s.split(SEP);
@@ -353,7 +465,11 @@ async fn read_loop(
     if !tail.is_empty() && !status.is_some_and(|s| s.success()) {
         msg.push_str(&format!(":\n{}", tail.join("\n")));
     }
-    let _ = events.send(MpvEvent::Exited(msg));
+    let closed_by_user = status.is_some_and(|s| s.success());
+    let _ = events.send(MpvEvent::Exited {
+        message: msg,
+        closed_by_user,
+    });
 }
 
 fn same_load(requested: &str, reported: &str) -> bool {
@@ -422,6 +538,14 @@ fn explain_load_failure(path: &str, file_error: &str, log: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_and_quoting() {
+        assert_eq!(parse_version("mpv 0.41.0"), Some((0, 41)));
+        assert_eq!(parse_version("mpv v0.37.0-dirty"), Some((0, 37)));
+        assert_eq!(parse_version("garbage"), None);
+        assert_eq!(quote_opt("a,b=c"), "%5%a,b=c");
+    }
 
     #[test]
     fn diagnostics_prefer_specific_lines() {
