@@ -49,7 +49,8 @@ three modules expose `programs.syncplay-rs.enable` and
 
 The package includes nixpkgs' mpv and yt-dlp as a fallback at the end of
 `PATH`. Your own mpv, or an absolute `playerpath` in `syncplay.ini`, still
-wins. On macOS you also get `Syncplay-rs.app`, which nix-darwin and
+wins. If that absolute path no longer exists (a Nix store path after a
+rebuild, say), the player is looked up by name on `PATH` instead. On macOS you also get `Syncplay-rs.app`, which nix-darwin and
 home-manager put in your Applications folder. On Linux you get a desktop
 entry.
 

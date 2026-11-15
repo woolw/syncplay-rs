@@ -2345,6 +2345,15 @@ impl Core {
         let generation = self.mpv_gen;
         self.mpv = None;
         self.player_starting = true;
+        // A configured absolute path can go stale (a Nix store path after a
+        // rebuild, an uninstalled copy); look the same name up on PATH then.
+        if let Some(name) = mpv::path_fallback(&self.cfg.player_path) {
+            self.info(format!(
+                "Player path '{}' no longer exists; using '{name}' from PATH instead.",
+                self.cfg.player_path
+            ));
+            self.cfg.player_path = name;
+        }
         self.info(format!("Starting mpv ({})…", self.cfg.player_path));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let main = self.mpv_events.clone();

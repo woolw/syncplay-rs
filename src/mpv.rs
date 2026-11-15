@@ -196,6 +196,16 @@ fn augmented_path() -> Option<std::ffi::OsString> {
     std::env::join_paths(paths).ok()
 }
 
+/// If `player_path` names a location (not a bare command) where nothing
+/// exists, returns its file name so it can be looked up on `PATH` instead.
+pub fn path_fallback(player_path: &str) -> Option<String> {
+    let path = std::path::Path::new(player_path);
+    if path.components().count() < 2 || path.exists() {
+        return None;
+    }
+    Some(path.file_name()?.to_str()?.to_string())
+}
+
 pub async fn spawn(
     player_path: &str,
     user_args: &[String],
@@ -592,5 +602,16 @@ mod tests {
             &["[ytdl_hook] youtube-dl failed: not found or not enough permissions"],
         );
         assert!(why.contains("yt-dlp isn't installed"), "{why}");
+    }
+
+    #[test]
+    fn stale_player_path_falls_back_to_its_name() {
+        assert_eq!(
+            path_fallback("/nix/store/gone-system-path/bin/mpv").as_deref(),
+            Some("mpv")
+        );
+        assert_eq!(path_fallback("mpv"), None);
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(path_fallback(exe.to_str().unwrap()), None);
     }
 }
