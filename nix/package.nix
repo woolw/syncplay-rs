@@ -10,6 +10,7 @@
   libxkbcommon,
   wayland,
   vulkan-loader,
+  dbus,
   libGL,
   # Newer nixpkgs has these top-level; older ones only under `xorg`.
   libx11 ? null,
@@ -28,9 +29,11 @@
 
 let
   pick = new: old: if new != null then new else xorg.${old};
-  # winit/wgpu dlopen these at runtime on Linux.
+  # winit/wgpu dlopen these at runtime on Linux; rfd dlopens libdbus to reach
+  # the desktop portal, which is what opens the native (KDE/GNOME) file picker.
   runtimeLibs = lib.optionals stdenv.hostPlatform.isLinux [
     vulkan-loader
+    dbus
     libGL
     libxkbcommon
     wayland
