@@ -568,6 +568,7 @@ impl Core {
         v.paused = self.get_player_paused();
         v.trusted_domains = self.cfg.trusted_domains.clone();
         v.only_trusted = self.cfg.only_switch_to_trusted_domains;
+        v.media_dirs = self.cfg.media_search_directories.clone();
         v.autoplay = self.autoplay;
         v.autoplay_threshold = self.autoplay_threshold;
         v.prompts.retain(|p| self.prompts.contains_key(&p.id));
@@ -2416,7 +2417,7 @@ impl Core {
         let dirs = self.media.dirs();
         if dirs.is_empty() {
             Err("not found: you have no media directories set, so files added by others can't be located. \
-                 Add your video folders to 'mediasearchdirectories' (in the official client: File → Set media directories)."
+                 Add your video folders under 'Media directories…' in the top bar."
                 .into())
         } else if !self.media.has_scanned() {
             Err("still scanning your media directories, try again in a moment".into())
@@ -3086,6 +3087,33 @@ impl Core {
                     Ok(()) => self.info("Trusted domains updated.".into()),
                     Err(e) => self.error(format!(
                         "Trusted domains updated for this session, but saving failed: {e:#}"
+                    )),
+                }
+            }
+            Cmd::SetMediaDirectories(list) => {
+                let mut seen = HashSet::new();
+                let mut dirs = Vec::new();
+                for d in list {
+                    let d = d.trim().to_string();
+                    if d.is_empty() || !seen.insert(d.clone()) {
+                        continue;
+                    }
+                    if !Path::new(&d).is_dir() {
+                        self.error(format!(
+                            "Media directory '{d}' doesn't exist or isn't a folder; keeping it anyway."
+                        ));
+                    }
+                    dirs.push(d);
+                }
+                self.cfg.media_search_directories = dirs.clone();
+                self.media.set_dirs(dirs);
+                match self.cfg.save_media_search_directories() {
+                    Ok(()) => self.info(format!(
+                        "Media directories updated (saved to {}); scanning…",
+                        self.cfg.path.display()
+                    )),
+                    Err(e) => self.error(format!(
+                        "Media directories updated for this session, but saving failed: {e:#}"
                     )),
                 }
             }

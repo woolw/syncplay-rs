@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use tokio::sync::Notify;
+
 #[derive(Clone, Default)]
 pub struct MediaIndex {
     inner: Arc<RwLock<Index>>,
+    rescan: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -28,6 +31,17 @@ impl MediaIndex {
         self.inner.read().unwrap().dirs.clone()
     }
 
+    /// Replaces the search directories and rescans right away.
+    pub fn set_dirs(&self, dirs: Vec<String>) {
+        {
+            let mut i = self.inner.write().unwrap();
+            i.dirs = dirs;
+            i.files.clear();
+            i.scanned = false;
+        }
+        self.rescan.notify_one();
+    }
+
     pub fn find(&self, filename: &str) -> Option<PathBuf> {
         self.inner.read().unwrap().files.get(filename).cloned()
     }
@@ -42,15 +56,23 @@ impl MediaIndex {
         tokio::spawn(async move {
             loop {
                 let dirs = me.dirs();
-                let files = tokio::task::spawn_blocking(move || scan(&dirs))
+                let scan_dirs = dirs.clone();
+                let files = tokio::task::spawn_blocking(move || scan(&scan_dirs))
                     .await
                     .unwrap_or_default();
                 {
                     let mut i = me.inner.write().unwrap();
-                    i.files = files;
-                    i.scanned = true;
+                    // Drop the result if the directories changed mid-scan;
+                    // set_dirs has already queued another pass.
+                    if i.dirs == dirs {
+                        i.files = files;
+                        i.scanned = true;
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = me.rescan.notified() => {}
+                }
             }
         });
     }

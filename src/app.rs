@@ -34,6 +34,8 @@ pub struct App {
     show_trusted: bool,
     trusted_text: String,
     trusted_only: bool,
+    show_media_dirs: bool,
+    media_dirs_text: String,
     show_password: bool,
     selected: Option<usize>,
     last_room: String,
@@ -56,6 +58,8 @@ impl App {
             show_trusted: false,
             trusted_text: String::new(),
             trusted_only: true,
+            show_media_dirs: false,
+            media_dirs_text: String::new(),
             show_password: false,
             selected: None,
             last_room: String::new(),
@@ -113,6 +117,7 @@ impl eframe::App for App {
         });
 
         self.trusted_window(&ctx, &view, &mut out);
+        self.media_dirs_window(&ctx, &mut out);
         self.prompt_modal(&ctx, &view, &mut out);
         self.debug_screenshot(&ctx);
 
@@ -239,6 +244,10 @@ impl App {
                 self.show_trusted = true;
                 self.trusted_text = view.trusted_domains.join("\n");
                 self.trusted_only = view.only_trusted;
+            }
+            if ui.button("Media directories…").clicked() {
+                self.show_media_dirs = true;
+                self.media_dirs_text = view.media_dirs.join("\n");
             }
         });
     }
@@ -531,6 +540,43 @@ impl App {
         });
         if !open || close {
             self.show_trusted = false;
+        }
+    }
+
+    fn media_dirs_window(&mut self, ctx: &egui::Context, out: &mut Vec<Cmd>) {
+        if !self.show_media_dirs {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Media directories").open(&mut open).resizable(true).default_width(460.0).show(ctx, |ui| {
+            ui.label("Folders (searched recursively) where playlist files added by others are looked up by filename. One per line.");
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut self.media_dirs_text).desired_rows(6).desired_width(f32::INFINITY));
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Add folder…").clicked()
+                    && let Some(dirs) = rfd::FileDialog::new().set_title("Add media directory").pick_folders()
+                {
+                    for d in dirs {
+                        if !self.media_dirs_text.is_empty() && !self.media_dirs_text.ends_with('\n') {
+                            self.media_dirs_text.push('\n');
+                        }
+                        self.media_dirs_text.push_str(&d.to_string_lossy());
+                    }
+                }
+                if ui.button("Save").clicked() {
+                    out.push(Cmd::SetMediaDirectories(self.media_dirs_text.lines().map(str::to_string).collect()));
+                    close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+            ui.label(RichText::new("Saved to the same syncplay.ini the official client uses.").small().color(GREY));
+        });
+        if !open || close {
+            self.show_media_dirs = false;
         }
     }
 

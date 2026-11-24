@@ -279,6 +279,15 @@ impl Config {
         )
     }
 
+    /// Persists `mediasearchdirectories`, in the official client's format.
+    pub fn save_media_search_directories(&self) -> Result<()> {
+        self.save_option(
+            "client_settings",
+            "mediasearchdirectories",
+            &format_py_str_list(&self.media_search_directories),
+        )
+    }
+
     /// Persists the connection fields edited in the UI.
     pub fn save_connection(&self) -> Result<()> {
         self.save_option("server_data", "host", &self.host)?;
