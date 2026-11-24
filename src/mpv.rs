@@ -501,6 +501,13 @@ fn explain_load_failure(path: &str, file_error: &str, log: &[&str]) -> String {
         Some(
             "YouTube wants a signed-in browser session (bot check). Let yt-dlp use your browser's cookies: add `ytdl-raw-options-append=cookies-from-browser=<browser>` (e.g. brave, firefox) to mpv.conf.",
         )
+    } else if all.contains("page needs to be reloaded")
+        || all.contains("challenge solving failed")
+        || all.contains("nsig extraction failed")
+    {
+        Some(
+            "YouTube rejected yt-dlp's request, which usually means your yt-dlp is older than YouTube's current player. Update yt-dlp (a newer one on your PATH takes precedence over a bundled one). If it's already current, pass browser cookies: `ytdl-raw-options-append=cookies-from-browser=<browser>` in mpv.conf.",
+        )
     } else if all.contains("429") || all.contains("too many requests") {
         Some(
             "the site is rate-limiting you (HTTP 429). Wait a bit; for YouTube, passing browser cookies to yt-dlp (`ytdl-raw-options-append=cookies-from-browser=<browser>` in mpv.conf) usually avoids it.",
@@ -592,6 +599,18 @@ mod tests {
         let why = explain_load_failure("https://youtu.be/s4utylnQii0", "loading failed", &log);
         assert!(why.contains("cookies-from-browser"), "{why}");
         assert!(why.contains("bot check"), "{why}");
+    }
+
+    #[test]
+    fn youtube_reload_page_hint() {
+        let log = ["[ytdl_hook] ERROR: [youtube] O8yWDJDyu70: The page needs to be reloaded."];
+        let why = explain_load_failure(
+            "https://youtu.be/O8yWDJDyu70",
+            "unrecognized file format",
+            &log,
+        );
+        assert!(why.contains("Update yt-dlp"), "{why}");
+        assert!(!why.contains("isn't a media file"), "{why}");
     }
 
     #[test]
