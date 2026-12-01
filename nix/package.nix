@@ -113,7 +113,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Syncplay client that tells you why something can't be played";
-    homepage = "https://git.woolw.dev/woolw/syncplay-rs";
+    homepage = "https://github.com/woolw/syncplay-rs";
     mainProgram = "syncplay-rs";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };

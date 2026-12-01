@@ -1,0 +1,63 @@
+# Lint, test and build on every push and pull request.
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nix:
+    name: Nix build, tests, fmt, clippy
+    # "Release vX" commits are tested by the release workflow, which starts at
+    # the same time.
+    if: ${{ !startsWith(github.event.head_commit.message, 'Release v') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+
+      - name: Build package (runs unit tests)
+        run: nix build -L .#default
+
+      - name: Format
+        run: nix develop -c cargo fmt --check
+
+      - name: Clippy
+        run: nix develop -c cargo clippy --locked --all-targets -- -D warnings
+
+  windows:
+    name: Windows cross-build
+    if: ${{ !startsWith(github.event.head_commit.message, 'Release v') }}
+    runs-on: ubuntu-latest
+    container:
+      image: buildpack-deps:bookworm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up toolchain and system libraries
+        run: bash .github/scripts/setup-linux.sh
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (Windows, cross)
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+
+  macos:
+    name: macOS build and tests
+    if: ${{ !startsWith(github.event.head_commit.message, 'Release v') }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --locked

@@ -58,7 +58,7 @@ Add the input:
 
 ```nix
 inputs.syncplay-rs = {
-  url = "git+https://git.woolw.dev/woolw/syncplay-rs.git";
+  url = "github:woolw/syncplay-rs";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
@@ -128,50 +128,43 @@ Without Nix, use any recent stable Rust toolchain. On Linux you also need the
 usual winit/wgpu libraries (`libxkbcommon`, Wayland/X11, Vulkan or GL) and
 GTK3 for the file picker.
 
-## CI and releases (Forgejo Actions)
+## CI and releases (GitHub Actions)
 
-- **`.forgejo/workflows/ci.yml`** runs on every push and pull request. One
-  job runs in a `nixos/nix` container: it does `nix build`, which also runs
+- **`.github/workflows/ci.yml`** runs on every push and pull request. One
+  job uses Nix: it does `nix build`, which also runs
   the tests, then fmt and clippy (`-D warnings`) inside `nix develop`. A
-  second job cross-builds for Windows in a Debian container.
-- **`.forgejo/workflows/release.yml`** builds
+  second job cross-builds for Windows in a Debian container, and a third
+  runs the tests on macOS.
+- **`.github/workflows/release.yml`** builds
   `syncplay-rs-<tag>-x86_64-linux.tar.gz`,
-  `syncplay-rs-<tag>-x86_64-windows.zip` and `SHA256SUMS`, then attaches
+  `syncplay-rs-<tag>-x86_64-windows.zip`,
+  `syncplay-rs-<tag>-macos-universal.zip` and `SHA256SUMS`, then attaches
   them to the release. It runs in three cases:
   - You push a tag like `v0.2.0`, for example with `scripts/release.sh`.
     The release is created with a changelog built from the commits since the
     previous tag.
-  - You publish a release in the Forgejo web UI. The binaries get attached,
+  - You publish a release with a new tag on GitHub. The binaries get attached,
     and notes you wrote yourself are kept.
   - You click **Run workflow** under Actions → release and enter an existing
     tag, for example to add binaries to an older release.
 
-  The tag must match `version` in `Cargo.toml` at that tag. If a release
-  already has its binaries, the run stops early, so overlapping triggers
-  don't build twice. Re-runs replace files with the same name. It uses the
-  automatic job token, so you don't need a secret.
-- **macOS.** Linux runners can't build it, because linking needs Apple's
-  SDK. Either build it by hand on a Mac and attach it to the release:
+  The tag must match `version` in `Cargo.toml` at that tag. Nothing is
+  published unless every platform built. Re-runs replace files with the same
+  name. It uses the automatic job token, so you don't need a secret.
+- **macOS by hand.** The workflow runs `scripts/build-macos.sh`, which works
+  on any Mac too; `--upload` attaches the result with `gh`:
 
   ```sh
   git checkout v0.2.0
-  FORGEJO_TOKEN=<token with write:repository> scripts/build-macos.sh --upload
+  scripts/build-macos.sh --upload
   ```
 
   Run this outside `nix develop`. It uses rustup and Apple's toolchain, so
   the app runs on any Mac, and it refuses to package a binary that links
-  against `/nix/store`. Without `--upload` it only builds
-  `dist/macos/syncplay-rs-<tag>-macos-universal.zip`, a universal,
-  ad-hoc-signed app.
+  against `/nix/store`.
 
-  Or automate it: register a `forgejo-runner` on a Mac in host mode with
-  the label `macos`, and set the repository variable `MACOS_RELEASE=true`.
-  The release workflow then runs the same script for every release.
-
-All Linux jobs use `runs-on: docker`. The Nix job bootstraps Node.js into
-`nixos/nix:latest` for `actions/checkout`, like the dotfiles checks do. The
-release build uses `node:20-bookworm`, so the binaries don't depend on
-`/nix/store`. `.forgejo/scripts/setup-linux.sh` installs the build
+The release build uses a Debian 12 container, so the binaries don't depend on
+`/nix/store`. `.github/scripts/setup-linux.sh` installs the build
 dependencies with `apt`, or with `dnf` on Fedora.
 
 To cut a release, use the script. It keeps `Cargo.toml`, `Cargo.lock`, the

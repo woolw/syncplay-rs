@@ -2,7 +2,7 @@
 # Prepares a Linux runner for building: system libraries for winit/wgpu/rfd,
 # the mingw cross linker for Windows, and a rustup toolchain.
 #
-# Works on Debian/Ubuntu (apt, e.g. the default Forgejo runner container) and
+# Works on Debian/Ubuntu (apt, e.g. the workflows' Debian container) and
 # Fedora (dnf, e.g. a runner in host mode). Uses sudo when not root; that has
 # to work without a password prompt (`sudo -n`).
 set -euo pipefail
@@ -41,4 +41,4 @@ rustup component add rustfmt clippy
 rustup target add x86_64-pc-windows-gnu
 
 # Make cargo available to later steps.
-echo "$HOME/.cargo/bin" >> "${FORGEJO_PATH:-$GITHUB_PATH}"
+echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"

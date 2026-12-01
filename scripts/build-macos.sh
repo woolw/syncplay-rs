@@ -10,9 +10,7 @@
 # A Nix-linked binary references /nix/store and wouldn't run on other Macs,
 # so the script refuses to package one.
 #
-# --upload needs a Forgejo access token with write:repository scope
-# (Settings -> Applications -> Access tokens), from FORGEJO_TOKEN,
-# ~/.config/syncplay-rs/forgejo-token or the Keychain item "syncplay-rs-forgejo",
+# --upload needs gh, logged in (`gh auth login`),
 # and HEAD must be
 # the release tag (v<version from Cargo.toml>), so the binary matches the release.
 set -euo pipefail
@@ -40,15 +38,7 @@ version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$src/Cargo.toml" | head -1)"
 tag="v$version"
 
 if [ "$upload" = 1 ]; then
-  # Same lookup as scripts/release.sh: env, token file, then the Keychain.
-  token_file="${XDG_CONFIG_HOME:-$HOME/.config}/syncplay-rs/forgejo-token"
-  if [ -z "${FORGEJO_TOKEN:-}" ] && [ -r "$token_file" ]; then
-    FORGEJO_TOKEN="$(tr -d '[:space:]' <"$token_file")"
-  fi
-  if [ -z "${FORGEJO_TOKEN:-}" ]; then
-    FORGEJO_TOKEN="$(security find-generic-password -a "${USER:-$(id -un)}" -s syncplay-rs-forgejo -w 2>/dev/null || true)"
-  fi
-  [ -n "${FORGEJO_TOKEN:-}" ] || die "no token: set FORGEJO_TOKEN, write it to $token_file, or store it in the Keychain: security add-generic-password -a \"\$USER\" -s syncplay-rs-forgejo -w"
+  command -v gh >/dev/null || die "gh not found (needed for --upload)"
   head_tags="$(git -C "$src" tag --points-at HEAD)"
   printf '%s\n' "$head_tags" | grep -qx "$tag" || die "HEAD isn't tagged $tag; check out the release first: git checkout $tag"
 fi
@@ -114,10 +104,5 @@ cp "$out/$zip_name" "$out/$zip_name.sha256" "$work/upload/"
 echo "Built $out/$zip_name ($(lipo -archs "$bin"))"
 
 if [ "$upload" = 1 ]; then
-  remote="$(git -C "$src" remote get-url origin)"
-  # ssh://git@host:port/owner/repo.git or https://host/owner/repo.git -> https://host + owner/repo
-  host="$(printf '%s' "$remote" | sed -E 's#^[a-z+]+://([^@/]+@)?([^:/]+).*#\2#; s#^[^@]+@([^:]+):.*#\1#')"
-  repo="$(printf '%s' "$remote" | sed -E 's#^[a-z+]+://[^/]+/##; s#^[^@]+@[^:]+:##; s#\.git$##')"
-  FORGEJO_SERVER_URL="${FORGEJO_SERVER_URL:-https://$host}" FORGEJO_REPOSITORY="$repo" RELEASE_TOKEN="$FORGEJO_TOKEN" \
-    bash "$here/.forgejo/scripts/release-assets.sh" upload "$tag" "$work/upload"
+  (cd "$src" && bash "$here/.github/scripts/publish-release.sh" "$tag" "$work/upload")
 fi

@@ -1,0 +1,172 @@
+# Builds the Linux, Windows and macOS binaries and attaches them to the GitHub
+# release.
+#
+# Runs when:
+#   - a tag like `v0.2.0` is pushed (scripts/release.sh does this, and so does
+#     publishing a release with a new tag in the web UI); the release is
+#     created if it doesn't exist yet, and notes written by hand are kept,
+#   - you click "Run workflow" (Actions -> release) and enter an existing tag,
+#     e.g. to attach binaries to an older release or retry a failed one.
+# The tag must match `version` in Cargo.toml at that tag. Re-uploads replace
+# same-named files. Nothing is published unless every platform built.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and attach binaries for (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  linux-windows:
+    name: Linux and Windows
+    runs-on: ubuntu-latest
+    # Plain Debian 12 (not Nix, not the runner's newer Ubuntu): release
+    # binaries must not depend on /nix/store, and an older glibc runs on more
+    # distributions.
+    container:
+      image: buildpack-deps:bookworm
+    steps:
+      # Release scripts come from the workflow's own commit (so "Run workflow"
+      # on an old tag still uses current tooling); the build uses the tag,
+      # checked out to release-src/ (not src/: that's the repo's own source dir).
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          path: release-src
+
+      - name: Check tag matches Cargo.toml version
+        shell: bash
+        working-directory: release-src
+        run: |
+          case "$TAG" in v*) ;; *) echo "::error::'$TAG' is not a release tag (expected v<version>)"; exit 1 ;; esac
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG doesn't match Cargo.toml version $version at that tag (expected v$version). Use scripts/release.sh to keep them in sync."
+            exit 1
+          fi
+
+      - name: Set up toolchain and system libraries
+        run: bash .github/scripts/setup-linux.sh
+
+      - name: Test
+        working-directory: release-src
+        run: cargo test --locked
+
+      - name: Build Linux x86_64
+        working-directory: release-src
+        run: cargo build --locked --release
+
+      - name: Build Windows x86_64
+        working-directory: release-src
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+
+      - name: Package
+        shell: bash
+        working-directory: release-src
+        run: |
+          out=dist/release
+          mkdir -p "$out" staging
+
+          lin="syncplay-rs-$TAG-x86_64-linux"
+          mkdir -p "staging/$lin"
+          cp target/release/syncplay-rs README.md "staging/$lin/"
+          tar -C staging -czf "$out/$lin.tar.gz" "$lin"
+
+          win="syncplay-rs-$TAG-x86_64-windows"
+          mkdir -p "staging/$win"
+          cp target/x86_64-pc-windows-gnu/release/syncplay-rs.exe README.md "staging/$win/"
+          (cd staging && zip -qr "../$out/$win.zip" "$win")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-windows
+          path: release-src/dist/release/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS (universal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          path: release-src
+
+      # Same script you can run by hand on a Mac, taken from the workflow's
+      # commit and pointed at the tag's sources. It adds the Rust targets.
+      - name: Build universal app
+        run: bash scripts/build-macos.sh --src release-src --out "$PWD/dist"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [linux-windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+
+      - name: Release notes
+        run: |
+          prev="$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)"
+          {
+            echo "## Changes"
+            echo
+            if [ -n "$prev" ]; then
+              git log --no-merges --format='- %s' "$prev..$TAG"
+            else
+              git log --no-merges --format='- %s' "$TAG"
+            fi
+            echo
+            echo "## Downloads"
+            echo
+            echo "- **Linux x86_64**: \`*-x86_64-linux.tar.gz\`. Needs mpv, plus GTK3, libxkbcommon and Vulkan or GL from your distro. On NixOS, use the flake instead."
+            echo "- **Windows x86_64**: \`*-x86_64-windows.zip\`. Needs mpv on PATH, or set the player path in syncplay.ini."
+            echo "- **macOS**: \`*-macos-universal.zip\`. The app isn't signed, so after unzipping run \`xattr -dr com.apple.quarantine Syncplay-rs.app\`."
+            echo "- **Nix (NixOS / nix-darwin / home-manager)**: see the README."
+            echo
+            echo "Verify downloads against \`SHA256SUMS\`."
+          } > notes.md
+          cat notes.md
+
+      - name: Publish
+        run: bash .github/scripts/publish-release.sh "$TAG" dist notes.md
