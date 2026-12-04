@@ -8,7 +8,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::client::format_time;
 use crate::config::Config;
 use crate::trust::is_url;
-use crate::view::{Cmd, ItemState, LogKind, View};
+use crate::view::{Cmd, ItemState, LogKind, UpdateState, View};
 
 const ORANGE: Color32 = Color32::from_rgb(230, 140, 30);
 const RED: Color32 = Color32::from_rgb(220, 70, 70);
@@ -249,7 +249,71 @@ impl App {
                 self.show_media_dirs = true;
                 self.media_dirs_text = view.media_dirs.join("\n");
             }
+            ui.separator();
+            self.update_controls(ui, &view.update, out);
         });
+    }
+
+    fn update_controls(&mut self, ui: &mut egui::Ui, state: &UpdateState, out: &mut Vec<Cmd>) {
+        let check = |ui: &mut egui::Ui, out: &mut Vec<Cmd>| {
+            if ui
+                .button("Check for updates")
+                .on_hover_text(format!(
+                    "You have syncplay-rs {}",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .clicked()
+            {
+                out.push(Cmd::CheckForUpdates);
+            }
+        };
+        match state {
+            UpdateState::Idle => check(ui, out),
+            UpdateState::UpToDate => {
+                check(ui, out);
+                ui.label(RichText::new("✔ up to date").color(GREEN));
+            }
+            UpdateState::Failed(why) => {
+                check(ui, out);
+                ui.label(RichText::new("⚠ update failed").color(RED))
+                    .on_hover_text(why);
+            }
+            UpdateState::Checking => {
+                ui.spinner();
+                ui.label("Checking for updates…");
+            }
+            UpdateState::Available {
+                version,
+                blocked: None,
+            } => {
+                let text = RichText::new(format!("⬆ Update to {version}")).color(GREEN);
+                if ui
+                    .button(text)
+                    .on_hover_text(format!(
+                        "Download syncplay-rs {version} from GitHub and install it over this copy ({}). It starts the next time you open syncplay-rs.",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .clicked()
+                {
+                    out.push(Cmd::InstallUpdate);
+                }
+            }
+            UpdateState::Available {
+                version,
+                blocked: Some(why),
+            } => {
+                ui.label(RichText::new(format!("⬆ {version} is out")).color(ORANGE))
+                    .on_hover_text(format!("This copy can't update itself: {why}."));
+            }
+            UpdateState::Installing(version) => {
+                ui.spinner();
+                ui.label(format!("Installing {version}…"));
+            }
+            UpdateState::Installed(version) => {
+                ui.label(RichText::new(format!("✔ Updated to {version}")).color(GREEN))
+                    .on_hover_text("Restart syncplay-rs to use the new version.");
+            }
+        }
     }
 
     fn user_list(&mut self, ui: &mut egui::Ui, view: &View, out: &mut Vec<Cmd>) {

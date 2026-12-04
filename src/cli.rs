@@ -23,6 +23,8 @@ pub struct Cli {
 pub enum Parsed {
     Run(Cli),
     Exit(String),
+    /// `--update`: install the newest release, then exit.
+    Update,
 }
 
 pub fn usage() -> String {
@@ -37,6 +39,7 @@ pub fn usage() -> String {
          \x20 -r, --room ROOM          Room to join\n\
          \x20 -p, --password PASSWORD  Server password\n\
          \x20     --player-path PATH   mpv executable to use\n\
+         \x20     --update             Update to the newest release and exit\n\
          \x20 -V, --version            Print the version\n\
          \x20 -h, --help               Print this help\n\
          \n\
@@ -89,6 +92,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Parsed {
         };
         match flag.as_str() {
             "-h" | "--help" => return Parsed::Exit(usage()),
+            "--update" => return Parsed::Update,
             "-V" | "--version" => {
                 return Parsed::Exit(format!("syncplay-rs {}\n", env!("CARGO_PKG_VERSION")));
             }
@@ -166,6 +170,7 @@ mod tests {
         match parse(args.iter().map(|s| s.to_string())) {
             Parsed::Run(c) => c,
             Parsed::Exit(m) => panic!("unexpected exit: {m}"),
+            Parsed::Update => panic!("unexpected --update"),
         }
     }
 
@@ -214,6 +219,7 @@ mod tests {
         let c = run(&["--host", "example.org"]);
         assert_eq!((c.host.as_deref(), c.port), (Some("example.org"), None));
         assert!(matches!(parse(["--version".to_string()]), Parsed::Exit(_)));
+        assert!(matches!(parse(["--update".to_string()]), Parsed::Update));
         assert!(
             matches!(parse(["-n".to_string()]), Parsed::Exit(m) if m.contains("needs a value"))
         );

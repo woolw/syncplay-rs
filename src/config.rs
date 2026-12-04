@@ -35,6 +35,9 @@ pub struct Config {
     pub autoplay_require_same_filenames: bool,
     pub only_switch_to_trusted_domains: bool,
     pub trusted_domains: Vec<String>,
+    pub chat_input_enabled: bool,
+    pub chat_output_enabled: bool,
+    pub check_for_updates_automatically: bool,
 }
 
 impl Default for Config {
@@ -67,6 +70,9 @@ impl Default for Config {
             autoplay_require_same_filenames: true,
             only_switch_to_trusted_domains: true,
             trusted_domains: vec!["youtube.com".into(), "youtu.be".into()],
+            chat_input_enabled: true,
+            chat_output_enabled: true,
+            check_for_updates_automatically: true,
         }
     }
 }
@@ -266,6 +272,16 @@ impl Config {
         if let Some(v) = client.get("trusteddomains") {
             cfg.trusted_domains = parse_py_str_list(v);
         }
+        // The official client keeps these under [gui].
+        let gui = ini.get("gui").unwrap_or(&empty);
+        let g = |k: &str, d: bool| gui.get(k).map(|v| v == "True").unwrap_or(d);
+        cfg.chat_input_enabled = g("chatinputenabled", cfg.chat_input_enabled);
+        cfg.chat_output_enabled = g("chatoutputenabled", cfg.chat_output_enabled);
+        // Under [general]; "None" (never asked yet) counts as yes.
+        cfg.check_for_updates_automatically = ini
+            .get("general")
+            .and_then(|s| s.get("checkforupdatesautomatically"))
+            .is_none_or(|v| v != "False");
         Ok(cfg)
     }
 
@@ -395,6 +411,22 @@ mod tests {
             "r",
         );
         assert!(out.contains("name = me\nroom = r\n"));
+    }
+
+    #[test]
+    fn chat_settings_come_from_gui_section() {
+        let path =
+            std::env::temp_dir().join(format!("syncplay-rs-test-{:x}.ini", rand::random::<u64>()));
+        std::fs::write(
+            &path,
+            "[client_settings]\nname = me\n\n[gui]\nchatinputenabled = False\n\n[general]\ncheckforupdatesautomatically = False\n",
+        )
+        .unwrap();
+        let cfg = Config::load_from(path.clone()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!cfg.chat_input_enabled);
+        assert!(cfg.chat_output_enabled);
+        assert!(!cfg.check_for_updates_automatically);
     }
 
     #[test]

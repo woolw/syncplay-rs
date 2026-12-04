@@ -88,12 +88,12 @@ jobs:
 
           lin="syncplay-rs-$TAG-x86_64-linux"
           mkdir -p "staging/$lin"
-          cp target/release/syncplay-rs README.md "staging/$lin/"
+          cp target/release/syncplay-rs README.md LICENSE NOTICE "staging/$lin/"
           tar -C staging -czf "$out/$lin.tar.gz" "$lin"
 
           win="syncplay-rs-$TAG-x86_64-windows"
           mkdir -p "staging/$win"
-          cp target/x86_64-pc-windows-gnu/release/syncplay-rs.exe README.md "staging/$win/"
+          cp target/x86_64-pc-windows-gnu/release/syncplay-rs.exe README.md LICENSE NOTICE "staging/$win/"
           (cd staging && zip -qr "../$out/$win.zip" "$win")
 
       - uses: actions/upload-artifact@v7
@@ -165,6 +165,7 @@ jobs:
             echo "- **Linux x86_64**: \`*-x86_64-linux.tar.gz\`. Needs mpv, plus GTK3, libxkbcommon and Vulkan or GL from your distro. On NixOS, use the flake instead."
             echo "- **Windows x86_64**: \`*-x86_64-windows.zip\`. Needs mpv on PATH, or set the player path in syncplay.ini."
             echo "- **macOS**: \`*-macos-universal.zip\`. The app isn't signed, so after unzipping run \`xattr -dr com.apple.quarantine Syncplay-rs.app\`."
+            echo "- **Install or update with one command**: `scripts/install.sh` (Linux, macOS) or `scripts/install.ps1` (Windows); see the README."
             echo "- **Nix (NixOS / nix-darwin / home-manager)**: see the README."
             echo
             echo "Verify downloads against \`SHA256SUMS\`."

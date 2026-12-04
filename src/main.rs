@@ -10,6 +10,7 @@ mod media_opts;
 mod mpv;
 mod net;
 mod trust;
+mod update;
 mod view;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,8 +21,13 @@ fn main() -> eframe::Result {
     let cli = match cli::parse(std::env::args().skip(1)) {
         cli::Parsed::Run(c) => c,
         cli::Parsed::Exit(msg) => {
+            attach_console();
             print!("{msg}");
             std::process::exit(if msg.starts_with("error:") { 2 } else { 0 });
+        }
+        cli::Parsed::Update => {
+            attach_console();
+            std::process::exit(update::run_cli());
         }
     };
 
@@ -107,6 +113,23 @@ fn main() -> eframe::Result {
     );
     runtime.shutdown_timeout(std::time::Duration::from_millis(500));
     result
+}
+
+/// Release builds on Windows are GUI apps with no console of their own, so
+/// output for `--version`, `--help` and `--update` would go nowhere. Attach
+/// to the terminal they were started from, if any.
+fn attach_console() {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // SAFETY: plain Win32 call; failing (no parent console) is harmless.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }
 
 async fn wait_for_termination() {

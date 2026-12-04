@@ -40,6 +40,8 @@ pub enum MpvEvent {
         url: String,
         error: String,
     },
+    /// A chat message typed into mpv's own chat prompt.
+    ChatInput(String),
     /// mpv is gone. `closed_by_user` = it quit normally (window closed).
     Exited {
         message: String,
@@ -48,6 +50,12 @@ pub enum MpvEvent {
 }
 
 const SEP: &str = "\u{1f}";
+
+/// The in-player chat script (Enter to type, messages listed on screen).
+const CHAT_SCRIPT: &str = include_str!("syncplay_rs_chat.lua");
+/// mpv names a script after its file, so this also sets the
+/// `script-binding` and `script-opts` prefix (`syncplay_rs_chat`).
+const CHAT_SCRIPT_FILE: &str = "syncplay_rs_chat.lua";
 const REQ_FILE_INFO: u64 = 1;
 const REQ_VERSION: u64 = 2;
 const REQ_SUB_ADD_FIRST: u64 = 1000;
@@ -79,6 +87,8 @@ pub struct Mpv {
     /// The path most recently requested via loadfile.
     current_load: Arc<Mutex<Option<String>>>,
     state: Arc<Mutex<IpcState>>,
+    /// Chat goes to the chat script's overlay rather than `show-text`.
+    chat_overlay: bool,
 }
 
 impl Mpv {
@@ -149,7 +159,23 @@ impl Mpv {
     }
 
     pub fn osd(&self, text: &str, millis: u64) {
+        // JSON IPC commands don't expand `${...}`, so text shows as given.
         self.command(json!(["show-text", text, millis]));
+    }
+
+    /// Shows a chat message in mpv: in the chat overlay when the chat
+    /// script is loaded and chat output is on, otherwise as plain OSD text.
+    pub fn chat(&self, from: &str, text: &str) {
+        if self.chat_overlay {
+            self.command(json!([
+                "script-message",
+                "syncplay-rs-chat-show",
+                from,
+                text
+            ]));
+        } else {
+            self.osd(&format!("<{from}> {text}"), 4000);
+        }
     }
 
     pub fn quit(&self) {
@@ -206,12 +232,53 @@ pub fn path_fallback(player_path: &str) -> Option<String> {
     Some(path.file_name()?.to_str()?.to_string())
 }
 
+/// Writes the chat script where mpv can load it. It's written under a
+/// temporary name and then renamed, so another running syncplay-rs never
+/// sees half a file.
+fn install_chat_script() -> std::io::Result<std::path::PathBuf> {
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("syncplay-rs");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(CHAT_SCRIPT_FILE);
+    if std::fs::read_to_string(&path).is_ok_and(|s| s == CHAT_SCRIPT) {
+        return Ok(path);
+    }
+    let tmp = dir.join(format!("{CHAT_SCRIPT_FILE}.{:x}", rand::random::<u64>()));
+    std::fs::write(&tmp, CHAT_SCRIPT)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// What the in-player chat may do (`chatInputEnabled` and
+/// `chatOutputEnabled` in syncplay.ini).
+#[derive(Clone, Copy, Debug)]
+pub struct ChatOptions {
+    pub input: bool,
+    pub output: bool,
+}
+
 pub async fn spawn(
     player_path: &str,
     user_args: &[String],
+    chat: ChatOptions,
     events: mpsc::UnboundedSender<MpvEvent>,
 ) -> Result<Mpv> {
     let ipc = ipc_path();
+    let chat_script = if chat.input || chat.output {
+        match install_chat_script() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("in-player chat unavailable, couldn't write its mpv script: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut cmd = Command::new(player_path);
     cmd.arg(format!("--input-ipc-server={ipc}"))
         .args([
@@ -224,8 +291,16 @@ pub async fn spawn(
             "--pause=yes",
             "--title=Syncplay-rs: ${filename}",
         ])
-        .args(user_args)
-        .stdin(Stdio::null())
+        .args(user_args);
+    if let Some(script) = &chat_script {
+        // After the user's arguments, so their own --script-opts can't drop ours.
+        let input = if chat.input { "yes" } else { "no" };
+        cmd.arg(format!("--script={}", script.display()))
+            .arg(format!(
+                "--script-opts-append=syncplay_rs_chat-input={input}"
+            ));
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -263,6 +338,7 @@ pub async fn spawn(
         tx: tx.clone(),
         current_load: current_load.clone(),
         state: state.clone(),
+        chat_overlay: chat_script.is_some() && chat.output,
     };
 
     tokio::spawn(async move {
@@ -443,6 +519,15 @@ async fn read_loop(
                 }
             }
             Some("start-file") => diag.lines.clear(),
+            // `script-message` from the chat script reaches IPC clients too.
+            Some("client-message") => {
+                if let Some([kind, text]) = v["args"].as_array().map(Vec::as_slice)
+                    && kind.as_str() == Some("syncplay-rs-chat-send")
+                    && let Some(text) = text.as_str()
+                {
+                    let _ = events.send(MpvEvent::ChatInput(text.to_string()));
+                }
+            }
             Some("file-loaded") => {
                 let text = format!("${{path}}{SEP}${{filename}}{SEP}${{=duration:0}}");
                 let _ = tx
@@ -632,5 +717,37 @@ mod tests {
         assert_eq!(path_fallback("mpv"), None);
         let exe = std::env::current_exe().unwrap();
         assert_eq!(path_fallback(exe.to_str().unwrap()), None);
+    }
+
+    /// Needs mpv 0.38+ on PATH: `cargo test live_chat -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_chat_typed_in_mpv_comes_back() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let args = ["--no-config", "--vo=null", "--ao=null", "--force-window=no"].map(String::from);
+        let chat = ChatOptions {
+            input: true,
+            output: true,
+        };
+        let mpv = spawn("mpv", &args, chat, tx).await.unwrap();
+        assert!(mpv.chat_overlay);
+        // Give mpv a moment to load the script before pressing keys.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        mpv.chat("alice", "hello");
+        for key in ["ENTER", "h", "i", "ENTER"] {
+            mpv.command(json!(["keypress", key]));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let got = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = rx.recv().await {
+                if let MpvEvent::ChatInput(t) = ev {
+                    return Some(t);
+                }
+            }
+            None
+        })
+        .await;
+        mpv.quit();
+        assert_eq!(got.ok().flatten().as_deref(), Some("hi"));
     }
 }

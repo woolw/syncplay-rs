@@ -40,6 +40,50 @@ carry over. When it saves, it changes only the keys involved and leaves the
 rest of the file untouched. Set `SYNCPLAY_RS_CONFIG=/path/to/file.ini` to use
 a different file.
 
+## Installing from GitHub releases
+
+On Linux (x86_64) and macOS, this installs the latest release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/woolw/syncplay-rs/main/scripts/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/woolw/syncplay-rs/main/scripts/install.ps1 | iex
+```
+
+Downloads are checked against the release's `SHA256SUMS`.
+
+- **Linux:** installs `~/.local/bin/syncplay-rs` and a menu entry.
+- **macOS:** installs `Syncplay-rs.app` in `~/Applications`, or replaces the
+  one in `/Applications` if it's already there. It also links
+  `~/.local/bin/syncplay-rs` to it.
+- **Windows:** installs to `%LOCALAPPDATA%\Programs\syncplay-rs`, adds that
+  folder to your user `PATH`, and adds a Start menu shortcut.
+
+Options: `--version vX.Y.Z` / `-Version`, `--force` / `-Force` and
+`--uninstall` / `-Uninstall`. To pass them, download the script first, or
+see the comments at the top of each script. On NixOS, use the flake below.
+The release binaries don't run there.
+
+### Updating
+
+syncplay-rs updates itself. At startup it asks GitHub whether there's a
+newer release, and if there is, an **Update to X** button appears next to
+**Media directories…**. You can also press **Check for updates** there, or run
+`syncplay-rs --update`. The download is checked against `SHA256SUMS` and
+replaces the installed copy. On macOS the whole `Syncplay-rs.app` is
+replaced, so its signature stays valid. The new version starts the next time
+you open syncplay-rs.
+
+To turn off the check at startup, set `checkForUpdatesAutomatically = False`
+under `[general]` in syncplay.ini (the official client uses the same key).
+Copies installed with Nix, and builds from source, don't replace
+themselves. They tell you a new version is out and how to update instead.
+Running the install script again also updates.
+
 ## Installing with Nix
 
 The flake provides a package for `x86_64-linux`, `aarch64-linux` and
@@ -232,6 +276,14 @@ crashes, the app stays open with a **Restart mpv** button.
   `*.site.com` (a `*` matches one subdomain level) or `site.com/path`.
 - **Readiness** and **autoplay** work like in the official client. Managed
   rooms (`+room:PASSWORD`) are supported.
+- **Chat inside mpv**, like the official client. Press **Enter** in the
+  mpv window to type a message, **Enter** again to send it and **Esc** to
+  cancel. Messages appear at the bottom left of the video and fade out after
+  15 seconds. While you're typing, recent ones are listed above the prompt.
+  Typing needs mpv 0.38 or newer. `chatInputEnabled` and `chatOutputEnabled`
+  in syncplay.ini turn either part off. With output off, messages appear as
+  plain OSD text. To use another key, put
+  `KEY script-binding syncplay_rs_chat/chat` in mpv's `input.conf`.
 
 ## Debugging
 
@@ -249,6 +301,10 @@ SYNCPLAY_TEST_SERVER=127.0.0.1:18999 SYNCPLAY_TEST_MEDIA=/dir/with/test.mp4 \
   cargo test live -- --ignored --nocapture
 # STARTTLS handshake only (no login):
 SYNCPLAY_TLS_TEST=syncplay.pl:8999 cargo test tls_handshake -- --ignored
+# Reads the latest GitHub release and matches this platform's asset (network):
+cargo test live_update_check -- --ignored
+# In-player chat round trip through mpv (needs mpv 0.38+ on PATH):
+cargo test live_chat -- --ignored
 ```
 
 ## Layout
@@ -258,11 +314,20 @@ SYNCPLAY_TLS_TEST=syncplay.pl:8999 cargo test tls_handshake -- --ignored
 | `src/client.rs` | Protocol handling, playback sync, readiness and the shared playlist, ported from the official `client.py`/`protocols.py` |
 | `src/trust.rs` | Trusted-domain matching that returns a reason instead of a bool |
 | `src/mpv.rs` | mpv over JSON IPC (Unix socket / Windows named pipe), plus load-failure diagnosis |
+| `src/syncplay_rs_chat.lua` | mpv script for the in-player chat (prompt and on-screen messages), built into the binary |
 | `src/net.rs` | TCP + STARTTLS (rustls), newline-delimited JSON, reconnect with backoff |
 | `src/config.rs` | `syncplay.ini` reading and minimal in-place writing |
 | `src/media_opts.rs` | Per-file options (subtitles, referrer, ...) shared encrypted between syncplay-rs clients |
 | `src/cli.rs` | Command line (official-client-compatible `[file] -- [mpv args]`) |
+| `src/update.rs` | Self-update from GitHub releases (`self_update`), used by the update button and `--update` |
 | `scripts/build-macos.sh` | Universal, ad-hoc signed macOS app; `--upload` attaches it to the release |
 | `scripts/release.sh` | Version-synced release: bump, check, commit, tag, push |
+| `scripts/install.sh`, `scripts/install.ps1` | Install or update from the latest GitHub release |
 | `src/media.rs` | Media-directory file index |
 | `src/app.rs`, `src/view.rs` | egui UI, and the state/commands shared with the core |
+
+## License
+
+syncplay-rs is licensed under the [EUPL 1.2](LICENSE). Parts of it are
+ported from the official [Syncplay](https://github.com/Syncplay/syncplay)
+client, which is Apache-2.0 licensed. [NOTICE](NOTICE) says which parts.

@@ -1,0 +1,11 @@
+syncplay-rs
+Copyright 2026 woolw and syncplay-rs contributors
+
+Licensed under the EUPL, version 1.2 only (see LICENSE).
+
+This product includes software derived from Syncplay
+(https://syncplay.pl, https://github.com/Syncplay/syncplay),
+Copyright Syncplay contributors, licensed under the Apache License,
+Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). The protocol
+handling, playback sync, readiness and shared-playlist logic in
+src/client.rs is ported from Syncplay's client.py and protocols.py.

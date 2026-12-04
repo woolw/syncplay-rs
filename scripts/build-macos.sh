@@ -73,6 +73,13 @@ fi
 app="$work/Syncplay-rs.app"
 mkdir -p "$app/Contents/MacOS"
 cp "$bin" "$app/Contents/MacOS/syncplay-rs"
+# Older tags predate the license files.
+for f in LICENSE NOTICE; do
+  if [ -f "$src/$f" ]; then
+    mkdir -p "$app/Contents/Resources"
+    cp "$src/$f" "$app/Contents/Resources/"
+  fi
+done
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

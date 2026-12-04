@@ -61,6 +61,24 @@ pub struct Prompt {
     pub by: Option<String>,
 }
 
+/// Where checking for and installing an update stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    /// A newer release. `blocked` says why this copy can't install it itself.
+    Available {
+        version: String,
+        blocked: Option<String>,
+    },
+    Installing(String),
+    /// Installed; it starts with the next launch.
+    Installed(String),
+    Failed(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct View {
     pub status: String,
@@ -86,6 +104,7 @@ pub struct View {
     pub prompts: VecDeque<Prompt>,
     pub autoplay: bool,
     pub autoplay_threshold: u32,
+    pub update: UpdateState,
     pub log_version: u64,
 }
 
@@ -119,6 +138,9 @@ pub enum Cmd {
     PromptTrustAndPlay(u64),
     PromptPlayOnce(u64),
     PromptDismiss(u64),
+    CheckForUpdates,
+    /// Install the release that `UpdateState::Available` named.
+    InstallUpdate,
     RestartPlayer,
     Shutdown,
 }

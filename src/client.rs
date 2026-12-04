@@ -19,7 +19,10 @@ use crate::media_opts::{self, MediaOpts};
 use crate::mpv::{self, Mpv, MpvEvent};
 use crate::net::{self, NetCmd, NetEvent};
 use crate::trust::{self, UrlTrust, is_url};
-use crate::view::{Cmd, ItemState, LogKind, LogLine, PlaylistRow, Prompt, UserRow, View};
+use crate::update;
+use crate::view::{
+    Cmd, ItemState, LogKind, LogLine, PlaylistRow, Prompt, UpdateState, UserRow, View,
+};
 
 const PROTOCOL_VERSION: &str = "1.2.255";
 const REAL_VERSION: &str = "1.7.6";
@@ -277,6 +280,8 @@ pub struct Core {
     pending_switch: Option<(usize, bool, Option<String>, Instant)>,
     no_defer_entry: Option<String>,
     mpv_events: mpsc::UnboundedSender<(u64, MpvEvent)>,
+    update_events: mpsc::UnboundedSender<UpdateEvent>,
+    update: UpdateState,
     mpv_paused: bool,
     mpv_position: f64,
     mpv_position_at: Instant,
@@ -352,6 +357,15 @@ pub struct Startup {
     pub warnings: Vec<String>,
 }
 
+/// Results of the background update check and install.
+pub enum UpdateEvent {
+    Checked {
+        result: Result<Option<String>, String>,
+        manual: bool,
+    },
+    Installed(Result<String, String>),
+}
+
 pub async fn run(
     cfg: Config,
     startup: Startup,
@@ -361,7 +375,8 @@ pub async fn run(
 ) {
     let (net_tx, mut net_rx) = mpsc::unbounded_channel();
     let (mpv_tx, mut mpv_rx) = mpsc::unbounded_channel();
-    let mut core = Core::new(cfg, view, ctx, net_tx, mpv_tx);
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel();
+    let mut core = Core::new(cfg, view, ctx, net_tx, mpv_tx, update_tx);
     for w in startup.warnings {
         core.warn(w);
     }
@@ -369,6 +384,9 @@ pub async fn run(
     core.initial_opts = startup.media_opts;
     core.media.spawn_refresher();
     core.start_player();
+    if core.cfg.check_for_updates_automatically {
+        core.check_for_updates(false);
+    }
     if !core.cfg.name.is_empty() {
         core.connect();
     } else {
@@ -391,6 +409,7 @@ pub async fn run(
             },
             Some((generation, ev)) = net_rx.recv() => if generation == core.net_gen { core.handle_net(ev) },
             Some((generation, ev)) = mpv_rx.recv() => if generation == core.mpv_gen { core.handle_mpv(ev) },
+            Some(ev) = update_rx.recv() => core.handle_update(ev),
             _ = tick.tick() => core.tick(),
         }
         core.publish();
@@ -404,6 +423,7 @@ impl Core {
         ctx: eframe::egui::Context,
         net_events: mpsc::UnboundedSender<(u64, NetEvent)>,
         mpv_events: mpsc::UnboundedSender<(u64, MpvEvent)>,
+        update_events: mpsc::UnboundedSender<UpdateEvent>,
     ) -> Core {
         let media = MediaIndex::new(cfg.media_search_directories.clone());
         let mut core = Core {
@@ -439,6 +459,8 @@ impl Core {
             pending_switch: None,
             no_defer_entry: None,
             mpv_events,
+            update_events,
+            update: UpdateState::Idle,
             mpv_paused: true,
             mpv_position: 0.0,
             mpv_position_at: Instant::now(),
@@ -507,7 +529,12 @@ impl Core {
 
     fn log(&mut self, kind: LogKind, text: String) {
         let osd = match &kind {
-            LogKind::Chat(from) => Some(format!("<{from}> {text}")),
+            LogKind::Chat(from) => {
+                if let Some(mpv) = &self.mpv {
+                    mpv.chat(from, &text);
+                }
+                None
+            }
             LogKind::Error | LogKind::Warning => {
                 Some(text.lines().next().unwrap_or("").to_string())
             }
@@ -571,6 +598,7 @@ impl Core {
         v.media_dirs = self.cfg.media_search_directories.clone();
         v.autoplay = self.autoplay;
         v.autoplay_threshold = self.autoplay_threshold;
+        v.update = self.update.clone();
         v.prompts.retain(|p| self.prompts.contains_key(&p.id));
         if !self.log_buf.is_empty() {
             v.log.append(&mut self.log_buf);
@@ -2260,6 +2288,7 @@ impl Core {
                 self.mpv_paused = !gp;
                 self.player_set_paused(gp);
             }
+            MpvEvent::ChatInput(text) => self.send_chat(text),
             MpvEvent::SubAddFailed { url, error } => {
                 self.error(format!(
                     "Couldn't load subtitles from {url}: mpv says '{error}'."
@@ -2366,8 +2395,12 @@ impl Core {
             }
         });
         let (path, args) = (self.cfg.player_path.clone(), self.cfg.player_args.clone());
+        let chat = mpv::ChatOptions {
+            input: self.cfg.chat_input_enabled,
+            output: self.cfg.chat_output_enabled,
+        };
         tokio::spawn(async move {
-            let ev = match mpv::spawn(&path, &args, tx.clone()).await {
+            let ev = match mpv::spawn(&path, &args, chat, tx.clone()).await {
                 Ok(m) => MpvEvent::Started(m),
                 Err(e) => MpvEvent::StartFailed(format!("{e:#}")),
             };
@@ -2951,6 +2984,130 @@ impl Core {
         }
     }
 
+    // ------------------------------------------------------------- updates
+
+    /// Asks GitHub for a newer release in the background. An automatic
+    /// check (`manual` false) stays quiet unless it finds one.
+    fn check_for_updates(&mut self, manual: bool) {
+        if matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Installing(_) | UpdateState::Installed(_)
+        ) {
+            return;
+        }
+        if manual {
+            self.update = UpdateState::Checking;
+        }
+        let tx = self.update_events.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = update::check().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UpdateEvent::Checked { result, manual });
+        });
+    }
+
+    fn install_update(&mut self) {
+        let UpdateState::Available {
+            version,
+            blocked: None,
+        } = &self.update
+        else {
+            return;
+        };
+        let version = version.clone();
+        self.info(format!("Downloading syncplay-rs {version}…"));
+        self.update = UpdateState::Installing(version.clone());
+        let tx = self.update_events.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = update::install(&version).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UpdateEvent::Installed(result));
+        });
+    }
+
+    fn handle_update(&mut self, ev: UpdateEvent) {
+        match ev {
+            UpdateEvent::Checked {
+                result: Ok(Some(version)),
+                ..
+            } => {
+                let blocked = update::cannot_self_update();
+                match &blocked {
+                    None => self.info(format!(
+                        "syncplay-rs {version} is out (you have {}). Press 'Update to {version}' to install it.",
+                        update::CURRENT
+                    )),
+                    Some(why) => self.info(format!(
+                        "syncplay-rs {version} is out (you have {}), but {why}.",
+                        update::CURRENT
+                    )),
+                }
+                self.update = UpdateState::Available { version, blocked };
+            }
+            UpdateEvent::Checked {
+                result: Ok(None),
+                manual,
+            } => {
+                if manual {
+                    self.info(format!(
+                        "syncplay-rs {} is the latest version.",
+                        update::CURRENT
+                    ));
+                }
+                self.update = UpdateState::UpToDate;
+            }
+            UpdateEvent::Checked {
+                result: Err(e),
+                manual,
+            } => {
+                if manual {
+                    self.error(format!("Couldn't check for updates: {e}"));
+                    self.update = UpdateState::Failed(e);
+                } else {
+                    self.update = UpdateState::Idle;
+                }
+            }
+            UpdateEvent::Installed(Ok(version)) => {
+                self.info(format!(
+                    "Updated to syncplay-rs {version}. It starts the next time you open syncplay-rs."
+                ));
+                self.update = UpdateState::Installed(version);
+            }
+            UpdateEvent::Installed(Err(e)) => {
+                self.error(format!("Couldn't install the update: {e}"));
+                self.update = UpdateState::Failed(e);
+            }
+        }
+    }
+
+    /// Sends chat typed in the window or in mpv's chat prompt.
+    fn send_chat(&mut self, msg: String) {
+        let msg = msg.replace(['\n', '\r'], " ");
+        if msg.trim().is_empty() {
+            return;
+        }
+        if !self.logged {
+            self.error("Message not sent: you're not connected.".into());
+            return;
+        }
+        if !self.server_feature("chat") {
+            self.error("Message not sent: this server doesn't support chat.".into());
+            return;
+        }
+        let max = self
+            .server_features
+            .get("maxChatMessageLength")
+            .and_then(Value::as_u64)
+            .unwrap_or(150) as usize;
+        let chars: Vec<char> = msg.chars().collect();
+        if chars.len() > max {
+            self.info(format!(
+                "Message longer than the server's {max}-character limit; sending it in parts."
+            ));
+        }
+        for chunk in chars.chunks(max.max(1)) {
+            self.send(json!({ "Chat": chunk.iter().collect::<String>() }));
+        }
+    }
+
     fn handle_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Connect {
@@ -2991,32 +3148,9 @@ impl Core {
                 None => self.connect(),
             },
             Cmd::JoinRoom(r) => self.join_room(r),
-            Cmd::Chat(msg) => {
-                let msg = msg.replace(['\n', '\r'], " ");
-                if msg.trim().is_empty() {
-                    return;
-                }
-                if !self.logged {
-                    self.error("Message not sent: you're not connected.".into());
-                    return;
-                }
-                if !self.server_feature("chat") {
-                    self.error("Message not sent: this server doesn't support chat.".into());
-                    return;
-                }
-                let max = self
-                    .server_features
-                    .get("maxChatMessageLength")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(150) as usize;
-                let chars: Vec<char> = msg.chars().collect();
-                if chars.len() > max {
-                    self.info(format!("Message longer than the server's {max}-character limit; sending it in parts."));
-                }
-                for chunk in chars.chunks(max.max(1)) {
-                    self.send(json!({ "Chat": chunk.iter().collect::<String>() }));
-                }
-            }
+            Cmd::Chat(msg) => self.send_chat(msg),
+            Cmd::CheckForUpdates => self.check_for_updates(true),
+            Cmd::InstallUpdate => self.install_update(),
             Cmd::SetReady(r) => {
                 if !self.logged {
                     self.error("Can't change readiness: not connected.".into());
