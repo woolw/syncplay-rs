@@ -55,7 +55,10 @@ jobs:
   macos:
     name: macOS build and tests
     if: ${{ !startsWith(github.event.head_commit.message, 'Release v') }}
-    runs-on: macos-latest
+    # Intel pool, like the release job: the arm64 (macos-latest) pool is often
+    # out of capacity and cancels jobs before they start.
+    runs-on: macos-15-intel
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
