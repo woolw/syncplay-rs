@@ -148,14 +148,13 @@ jobs:
       - name: Release notes
         run: |
           prev="$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)"
+          range="$TAG"
+          [ -z "$prev" ] || range="$prev..$TAG"
           {
             echo "## Changes"
             echo
-            if [ -n "$prev" ]; then
-              git log --no-merges --format='- %s' "$prev..$TAG"
-            else
-              git log --no-merges --format='- %s' "$TAG"
-            fi
+            # Leave out the "Release vX" version-bump commit itself.
+            git log --no-merges --invert-grep --grep='^Release v' --format='- %s' "$range"
             echo
             echo "## Downloads"
             echo

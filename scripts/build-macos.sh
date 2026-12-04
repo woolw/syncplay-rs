@@ -10,9 +10,10 @@
 # A Nix-linked binary references /nix/store and wouldn't run on other Macs,
 # so the script refuses to package one.
 #
-# --upload needs gh, logged in (`gh auth login`),
-# and HEAD must be
-# the release tag (v<version from Cargo.toml>), so the binary matches the release.
+# The release workflow runs this on GitHub's macOS runners, so --upload is only
+# for redoing a release by hand. It needs gh, logged in (`gh auth login`), and
+# HEAD must be the release tag (v<version from Cargo.toml>), so the binary
+# matches the release.
 set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -26,7 +27,7 @@ while [ $# -gt 0 ]; do
     --upload) upload=1 ;;
     --src) src="$(cd "$2" && pwd)"; shift ;;
     --out) out="$2"; shift ;;
-    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h | --help) sed -n '/^set -euo/q;2,$s/^# \{0,1\}//p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
   shift

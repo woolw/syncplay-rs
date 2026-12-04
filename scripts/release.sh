@@ -18,7 +18,12 @@ step() { printf '\n==> %s\n' "$*"; }
 [ $# -ge 1 ] || die "usage: $0 <version> [--no-push]"
 version="${1#v}"
 push=1
-[ "${2:-}" = "--no-push" ] && push=0
+[ $# -le 2 ] || die "usage: $0 <version> [--no-push]"
+case "${2:-}" in
+  "") ;;
+  --no-push) push=0 ;;
+  *) die "unknown argument: $2 (usage: $0 <version> [--no-push])" ;;
+esac
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]] || die "'$version' isn't a semver version like 1.2.3"
 tag="v$version"
 

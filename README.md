@@ -168,10 +168,12 @@ The release build uses a Debian 12 container, so the binaries don't depend on
 dependencies with `apt`, or with `dnf` on Fedora.
 
 To cut a release, use the script. It keeps `Cargo.toml`, `Cargo.lock`, the
-flake and the tag at the same version, and runs the tests before tagging:
+flake and the tag at the same version, and runs the tests before tagging.
+Run it from a normal shell; it enters `nix develop` itself where needed:
 
 ```sh
-nix develop -c scripts/release.sh 0.2.0 --push
+scripts/release.sh 0.2.0              # bump, test, commit, tag, push
+scripts/release.sh 0.2.0 --no-push    # stop after the local commit and tag
 ```
 
 `Cargo.toml` is the only place the version is written. The flake reads it,
