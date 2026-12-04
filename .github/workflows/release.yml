@@ -104,7 +104,11 @@ jobs:
 
   macos:
     name: macOS (universal)
-    runs-on: macos-latest
+    # Intel runner: the arm64 (macos-latest) pool is often out of capacity and
+    # the job gets cancelled unstarted. The script cross-compiles both
+    # architectures, so the runner's own doesn't matter.
+    runs-on: macos-15-intel
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
