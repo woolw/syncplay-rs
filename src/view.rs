@@ -2,6 +2,20 @@
 
 use std::collections::VecDeque;
 
+use crate::config::ChatOutputMode;
+
+/// What the Settings tab edits. Each change is applied and saved to
+/// syncplay.ini straight away.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Settings {
+    /// Enter opens a chat prompt in mpv.
+    pub chat_input: bool,
+    /// Chat uses its own display in mpv; off, it shows as plain OSD text.
+    pub chat_output: bool,
+    pub chat_mode: ChatOutputMode,
+    pub check_for_updates: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum LogKind {
     Info,
@@ -104,6 +118,7 @@ pub struct View {
     pub prompts: VecDeque<Prompt>,
     pub autoplay: bool,
     pub autoplay_threshold: u32,
+    pub settings: Settings,
     pub update: UpdateState,
     pub log_version: u64,
 }
@@ -122,6 +137,7 @@ pub enum Cmd {
     Chat(String),
     SetReady(bool),
     SetAutoplay(bool, u32),
+    SetSettings(Settings),
     /// Double-click on a playlist entry.
     ActivatePlaylist(usize),
     /// Double-click on a user's file in the user list.

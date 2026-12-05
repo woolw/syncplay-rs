@@ -21,7 +21,7 @@ use crate::net::{self, NetCmd, NetEvent};
 use crate::trust::{self, UrlTrust, is_url};
 use crate::update;
 use crate::view::{
-    Cmd, ItemState, LogKind, LogLine, PlaylistRow, Prompt, UpdateState, UserRow, View,
+    Cmd, ItemState, LogKind, LogLine, PlaylistRow, Prompt, Settings, UpdateState, UserRow, View,
 };
 
 const PROTOCOL_VERSION: &str = "1.2.255";
@@ -595,6 +595,12 @@ impl Core {
         v.paused = self.get_player_paused();
         v.trusted_domains = self.cfg.trusted_domains.clone();
         v.only_trusted = self.cfg.only_switch_to_trusted_domains;
+        v.settings = Settings {
+            chat_input: self.cfg.chat_input_enabled,
+            chat_output: self.cfg.chat_output_enabled,
+            chat_mode: self.cfg.chat_output_mode,
+            check_for_updates: self.cfg.check_for_updates_automatically,
+        };
         v.media_dirs = self.cfg.media_search_directories.clone();
         v.autoplay = self.autoplay;
         v.autoplay_threshold = self.autoplay_threshold;
@@ -2395,10 +2401,7 @@ impl Core {
             }
         });
         let (path, args) = (self.cfg.player_path.clone(), self.cfg.player_args.clone());
-        let chat = mpv::ChatOptions {
-            input: self.cfg.chat_input_enabled,
-            output: self.cfg.chat_output_enabled,
-        };
+        let chat = self.chat_options();
         tokio::spawn(async move {
             let ev = match mpv::spawn(&path, &args, chat, tx.clone()).await {
                 Ok(m) => MpvEvent::Started(m),
@@ -2954,6 +2957,55 @@ impl Core {
         self.info(format!("Joined room '{}'", self.room));
     }
 
+    fn chat_options(&self) -> mpv::ChatOptions {
+        mpv::ChatOptions {
+            input: self.cfg.chat_input_enabled,
+            output: self.cfg.chat_output_enabled,
+            mode: self.cfg.chat_output_mode,
+        }
+    }
+
+    /// Applies what changed in the Settings tab and saves it to
+    /// syncplay.ini, under the keys the official client uses.
+    fn apply_settings(&mut self, s: Settings) {
+        let py = |b: bool| if b { "True" } else { "False" };
+        let mut saves = Vec::new();
+        if s.chat_input != self.cfg.chat_input_enabled {
+            self.cfg.chat_input_enabled = s.chat_input;
+            saves.push(("gui", "chatinputenabled", py(s.chat_input)));
+        }
+        if s.chat_output != self.cfg.chat_output_enabled {
+            self.cfg.chat_output_enabled = s.chat_output;
+            saves.push(("gui", "chatoutputenabled", py(s.chat_output)));
+        }
+        if s.chat_mode != self.cfg.chat_output_mode {
+            self.cfg.chat_output_mode = s.chat_mode;
+            saves.push(("gui", "chatoutputmode", s.chat_mode.as_str()));
+        }
+        // The chat script applies these without restarting mpv.
+        if !saves.is_empty()
+            && let Some(mpv) = &self.mpv
+        {
+            mpv.set_chat(self.chat_options());
+        }
+        if s.check_for_updates != self.cfg.check_for_updates_automatically {
+            self.cfg.check_for_updates_automatically = s.check_for_updates;
+            saves.push((
+                "general",
+                "checkforupdatesautomatically",
+                py(s.check_for_updates),
+            ));
+        }
+        for (section, key, value) in saves {
+            if let Err(e) = self.cfg.save_option(section, key, value) {
+                self.error(format!(
+                    "Setting changed for this session, but saving it failed: {e:#}"
+                ));
+                break;
+            }
+        }
+    }
+
     fn add_trusted_domain(&mut self, domain: &str) {
         if !self
             .cfg
@@ -3224,6 +3276,7 @@ impl Core {
                     )),
                 }
             }
+            Cmd::SetSettings(s) => self.apply_settings(s),
             Cmd::SetMediaDirectories(list) => {
                 let mut seen = HashSet::new();
                 let mut dirs = Vec::new();

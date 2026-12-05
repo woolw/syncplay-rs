@@ -37,7 +37,28 @@ pub struct Config {
     pub trusted_domains: Vec<String>,
     pub chat_input_enabled: bool,
     pub chat_output_enabled: bool,
+    pub chat_output_mode: ChatOutputMode,
     pub check_for_updates_automatically: bool,
+}
+
+/// How chat shows in mpv (`chatOutputMode` in syncplay.ini).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatOutputMode {
+    /// A list in the bottom-left corner that fades out.
+    #[default]
+    Chatroom,
+    /// Each message slides across the top of the screen.
+    Scrolling,
+}
+
+impl ChatOutputMode {
+    /// As syncplay.ini spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatOutputMode::Chatroom => "Chatroom",
+            ChatOutputMode::Scrolling => "Scrolling",
+        }
+    }
 }
 
 impl Default for Config {
@@ -72,6 +93,7 @@ impl Default for Config {
             trusted_domains: vec!["youtube.com".into(), "youtu.be".into()],
             chat_input_enabled: true,
             chat_output_enabled: true,
+            chat_output_mode: ChatOutputMode::Chatroom,
             check_for_updates_automatically: true,
         }
     }
@@ -277,6 +299,12 @@ impl Config {
         let g = |k: &str, d: bool| gui.get(k).map(|v| v == "True").unwrap_or(d);
         cfg.chat_input_enabled = g("chatinputenabled", cfg.chat_input_enabled);
         cfg.chat_output_enabled = g("chatoutputenabled", cfg.chat_output_enabled);
+        if let Some(v) = gui.get("chatoutputmode") {
+            cfg.chat_output_mode = match v.as_str() {
+                "Scrolling" => ChatOutputMode::Scrolling,
+                _ => ChatOutputMode::Chatroom,
+            };
+        }
         // Under [general]; "None" (never asked yet) counts as yes.
         cfg.check_for_updates_automatically = ini
             .get("general")
@@ -419,13 +447,14 @@ mod tests {
             std::env::temp_dir().join(format!("syncplay-rs-test-{:x}.ini", rand::random::<u64>()));
         std::fs::write(
             &path,
-            "[client_settings]\nname = me\n\n[gui]\nchatinputenabled = False\n\n[general]\ncheckforupdatesautomatically = False\n",
+            "[client_settings]\nname = me\n\n[gui]\nchatinputenabled = False\nchatoutputmode = Scrolling\n\n[general]\ncheckforupdatesautomatically = False\n",
         )
         .unwrap();
         let cfg = Config::load_from(path.clone()).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(!cfg.chat_input_enabled);
         assert!(cfg.chat_output_enabled);
+        assert_eq!(cfg.chat_output_mode, ChatOutputMode::Scrolling);
         assert!(!cfg.check_for_updates_automatically);
     }
 

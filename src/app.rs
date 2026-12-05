@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, RichText};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::client::format_time;
-use crate::config::Config;
+use crate::config::{ChatOutputMode, Config};
 use crate::trust::is_url;
 use crate::view::{Cmd, ItemState, LogKind, UpdateState, View};
 
@@ -20,8 +20,16 @@ fn status_dot(ui: &mut egui::Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
+/// What the middle of the window shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Chat,
+    Settings,
+}
+
 pub struct App {
     view: Arc<Mutex<View>>,
+    tab: Tab,
     cmds: UnboundedSender<Cmd>,
     host: String,
     port: String,
@@ -31,10 +39,8 @@ pub struct App {
     join_room: String,
     chat: String,
     add_url: String,
-    show_trusted: bool,
     trusted_text: String,
     trusted_only: bool,
-    show_media_dirs: bool,
     media_dirs_text: String,
     show_password: bool,
     selected: Option<usize>,
@@ -53,12 +59,11 @@ impl App {
             room: cfg.room.clone(),
             password: cfg.password.clone(),
             join_room: cfg.room.clone(),
+            tab: Tab::Chat,
             chat: String::new(),
             add_url: String::new(),
-            show_trusted: false,
             trusted_text: String::new(),
             trusted_only: true,
-            show_media_dirs: false,
             media_dirs_text: String::new(),
             show_password: false,
             selected: None,
@@ -113,11 +118,21 @@ impl eframe::App for App {
                 self.playlist(ui, &view, &mut out);
             });
         egui::CentralPanel::default().show(ui, |ui| {
-            self.chat_and_log(ui, &view, &mut out);
+            let was = self.tab;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Chat, "💬 Chat");
+                ui.selectable_value(&mut self.tab, Tab::Settings, "⚙ Settings");
+            });
+            if self.tab == Tab::Settings && was != Tab::Settings {
+                self.load_lists(&view);
+            }
+            ui.separator();
+            match self.tab {
+                Tab::Chat => self.chat_and_log(ui, &view, &mut out),
+                Tab::Settings => self.settings_tab(ui, &view, &mut out),
+            }
         });
 
-        self.trusted_window(&ctx, &view, &mut out);
-        self.media_dirs_window(&ctx, &mut out);
         self.prompt_modal(&ctx, &view, &mut out);
         self.debug_screenshot(&ctx);
 
@@ -239,15 +254,6 @@ impl App {
                 if ui.button("Restart mpv").clicked() {
                     out.push(Cmd::RestartPlayer);
                 }
-            }
-            if ui.button("Trusted domains…").clicked() {
-                self.show_trusted = true;
-                self.trusted_text = view.trusted_domains.join("\n");
-                self.trusted_only = view.only_trusted;
-            }
-            if ui.button("Media directories…").clicked() {
-                self.show_media_dirs = true;
-                self.media_dirs_text = view.media_dirs.join("\n");
             }
             ui.separator();
             self.update_controls(ui, &view.update, out);
@@ -579,69 +585,102 @@ impl App {
         });
     }
 
-    fn trusted_window(&mut self, ctx: &egui::Context, _view: &View, out: &mut Vec<Cmd>) {
-        if !self.show_trusted {
-            return;
-        }
-        let mut open = true;
-        let mut close = false;
-        egui::Window::new("Trusted domains").open(&mut open).resizable(true).default_width(380.0).show(ctx, |ui| {
-            ui.label("One per line. Entries may be 'domain.com', '*.domain.com' or 'domain.com/path'. 'www.' is implied.");
-            ui.checkbox(&mut self.trusted_only, "Only switch automatically to URLs on trusted domains");
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut self.trusted_text).desired_rows(10).desired_width(f32::INFINITY));
+    /// The Settings tab. The chat and update options apply (and are saved)
+    /// as soon as they're changed; the two lists have their own Save buttons.
+    fn settings_tab(&mut self, ui: &mut egui::Ui, view: &View, out: &mut Vec<Cmd>) {
+        let mut s = view.settings;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.heading("Chat in mpv");
+                ui.checkbox(&mut s.chat_input, "Press Enter in mpv to chat");
+                ui.checkbox(&mut s.chat_output, "Show chat in its own display in mpv")
+                    .on_hover_text("When off, chat messages still show in mpv, as plain on-screen text");
+                ui.add_enabled_ui(s.chat_output, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Style:");
+                        ui.radio_value(&mut s.chat_mode, ChatOutputMode::Chatroom, "Chatroom")
+                            .on_hover_text("A list in the bottom-left corner that fades out");
+                        ui.radio_value(&mut s.chat_mode, ChatOutputMode::Scrolling, "Scrolling")
+                            .on_hover_text("Each message slides across the top of the video");
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.heading("Updates");
+                ui.checkbox(&mut s.check_for_updates, "Check for updates at startup");
+
+                ui.add_space(10.0);
+                ui.heading("Trusted domains");
+                ui.label("URLs on these sites play without asking. One per line: 'domain.com', '*.domain.com' or 'domain.com/path'. 'www.' is implied.");
+                ui.checkbox(&mut self.trusted_only, "Only switch automatically to URLs on trusted domains");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.trusted_text)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        out.push(Cmd::SetTrustedDomains(
+                            self.trusted_text.lines().map(str::to_string).collect(),
+                            self.trusted_only,
+                        ));
+                    }
+                    if ui.button("Undo changes").clicked() {
+                        self.load_lists(view);
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.heading("Media directories");
+                ui.label("Folders (searched recursively) where playlist files added by others are looked up by filename. One per line.");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.media_dirs_text)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Add folder…").clicked()
+                        && let Some(dirs) = rfd::FileDialog::new()
+                            .set_title("Add media directory")
+                            .pick_folders()
+                    {
+                        for d in dirs {
+                            if !self.media_dirs_text.is_empty()
+                                && !self.media_dirs_text.ends_with('\n')
+                            {
+                                self.media_dirs_text.push('\n');
+                            }
+                            self.media_dirs_text.push_str(&d.to_string_lossy());
+                        }
+                    }
+                    if ui.button("Save").clicked() {
+                        out.push(Cmd::SetMediaDirectories(
+                            self.media_dirs_text.lines().map(str::to_string).collect(),
+                        ));
+                    }
+                    if ui.button("Undo changes").clicked() {
+                        self.load_lists(view);
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Saved to the same syncplay.ini the official client uses.")
+                        .small()
+                        .color(GREY),
+                );
             });
-            ui.horizontal(|ui| {
-                if ui.button("Save").clicked() {
-                    out.push(Cmd::SetTrustedDomains(self.trusted_text.lines().map(str::to_string).collect(), self.trusted_only));
-                    close = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    close = true;
-                }
-            });
-            ui.label(RichText::new("Saved to the same syncplay.ini the official client uses.").small().color(GREY));
-        });
-        if !open || close {
-            self.show_trusted = false;
+        if s != view.settings {
+            out.push(Cmd::SetSettings(s));
         }
     }
 
-    fn media_dirs_window(&mut self, ctx: &egui::Context, out: &mut Vec<Cmd>) {
-        if !self.show_media_dirs {
-            return;
-        }
-        let mut open = true;
-        let mut close = false;
-        egui::Window::new("Media directories").open(&mut open).resizable(true).default_width(460.0).show(ctx, |ui| {
-            ui.label("Folders (searched recursively) where playlist files added by others are looked up by filename. One per line.");
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut self.media_dirs_text).desired_rows(6).desired_width(f32::INFINITY));
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Add folder…").clicked()
-                    && let Some(dirs) = rfd::FileDialog::new().set_title("Add media directory").pick_folders()
-                {
-                    for d in dirs {
-                        if !self.media_dirs_text.is_empty() && !self.media_dirs_text.ends_with('\n') {
-                            self.media_dirs_text.push('\n');
-                        }
-                        self.media_dirs_text.push_str(&d.to_string_lossy());
-                    }
-                }
-                if ui.button("Save").clicked() {
-                    out.push(Cmd::SetMediaDirectories(self.media_dirs_text.lines().map(str::to_string).collect()));
-                    close = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    close = true;
-                }
-            });
-            ui.label(RichText::new("Saved to the same syncplay.ini the official client uses.").small().color(GREY));
-        });
-        if !open || close {
-            self.show_media_dirs = false;
-        }
+    /// Fills the Settings tab's list editors from the saved settings.
+    fn load_lists(&mut self, view: &View) {
+        self.trusted_text = view.trusted_domains.join("\n");
+        self.trusted_only = view.only_trusted;
+        self.media_dirs_text = view.media_dirs.join("\n");
     }
 
     fn prompt_modal(&mut self, ctx: &egui::Context, view: &View, out: &mut Vec<Cmd>) {

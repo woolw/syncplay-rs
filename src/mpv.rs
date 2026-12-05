@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
+use crate::config::ChatOutputMode;
 use crate::media_opts::MediaOpts;
 
 pub enum MpvEvent {
@@ -87,8 +89,12 @@ pub struct Mpv {
     /// The path most recently requested via loadfile.
     current_load: Arc<Mutex<Option<String>>>,
     state: Arc<Mutex<IpcState>>,
-    /// Chat goes to the chat script's overlay rather than `show-text`.
-    chat_overlay: bool,
+    /// The chat script got loaded (it's left out only if it couldn't be
+    /// written to disk).
+    chat_script: bool,
+    /// Chat goes to the chat script's display rather than `show-text`.
+    /// Shared by clones, so `set_chat` on any of them counts.
+    chat_output: Arc<AtomicBool>,
 }
 
 impl Mpv {
@@ -163,10 +169,10 @@ impl Mpv {
         self.command(json!(["show-text", text, millis]));
     }
 
-    /// Shows a chat message in mpv: in the chat overlay when the chat
+    /// Shows a chat message in mpv: in the chat display when the chat
     /// script is loaded and chat output is on, otherwise as plain OSD text.
     pub fn chat(&self, from: &str, text: &str) {
-        if self.chat_overlay {
+        if self.chat_script && self.chat_output.load(Ordering::Relaxed) {
             self.command(json!([
                 "script-message",
                 "syncplay-rs-chat-show",
@@ -176,6 +182,19 @@ impl Mpv {
         } else {
             self.osd(&format!("<{from}> {text}"), 4000);
         }
+    }
+
+    /// Switches the chat script between chatroom and scrolling output.
+    pub fn set_chat(&self, chat: ChatOptions) {
+        self.chat_output.store(chat.output, Ordering::Relaxed);
+        let yes_no = |b: bool| if b { "yes" } else { "no" };
+        self.command(json!([
+            "script-message",
+            "syncplay-rs-chat-config",
+            yes_no(chat.input),
+            yes_no(chat.output),
+            chat.mode.as_str()
+        ]));
     }
 
     pub fn quit(&self) {
@@ -253,12 +272,13 @@ fn install_chat_script() -> std::io::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-/// What the in-player chat may do (`chatInputEnabled` and
-/// `chatOutputEnabled` in syncplay.ini).
+/// What the in-player chat may do (`chatInputEnabled`,
+/// `chatOutputEnabled` and `chatOutputMode` in syncplay.ini).
 #[derive(Clone, Copy, Debug)]
 pub struct ChatOptions {
     pub input: bool,
     pub output: bool,
+    pub mode: ChatOutputMode,
 }
 
 pub async fn spawn(
@@ -268,16 +288,13 @@ pub async fn spawn(
     events: mpsc::UnboundedSender<MpvEvent>,
 ) -> Result<Mpv> {
     let ipc = ipc_path();
-    let chat_script = if chat.input || chat.output {
-        match install_chat_script() {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("in-player chat unavailable, couldn't write its mpv script: {e}");
-                None
-            }
+    // Loaded even with chat off, so it can be turned on while mpv runs.
+    let chat_script = match install_chat_script() {
+        Ok(p) => Some(p),
+        Err(e) => {
+            eprintln!("in-player chat unavailable, couldn't write its mpv script: {e}");
+            None
         }
-    } else {
-        None
     };
     let mut cmd = Command::new(player_path);
     cmd.arg(format!("--input-ipc-server={ipc}"))
@@ -294,10 +311,19 @@ pub async fn spawn(
         .args(user_args);
     if let Some(script) = &chat_script {
         // After the user's arguments, so their own --script-opts can't drop ours.
-        let input = if chat.input { "yes" } else { "no" };
+        let yes_no = |b: bool| if b { "yes" } else { "no" };
         cmd.arg(format!("--script={}", script.display()))
             .arg(format!(
-                "--script-opts-append=syncplay_rs_chat-input={input}"
+                "--script-opts-append=syncplay_rs_chat-input={}",
+                yes_no(chat.input)
+            ))
+            .arg(format!(
+                "--script-opts-append=syncplay_rs_chat-output={}",
+                yes_no(chat.output)
+            ))
+            .arg(format!(
+                "--script-opts-append=syncplay_rs_chat-mode={}",
+                chat.mode.as_str()
             ));
     }
     cmd.stdin(Stdio::null())
@@ -338,7 +364,8 @@ pub async fn spawn(
         tx: tx.clone(),
         current_load: current_load.clone(),
         state: state.clone(),
-        chat_overlay: chat_script.is_some() && chat.output,
+        chat_script: chat_script.is_some(),
+        chat_output: Arc::new(AtomicBool::new(chat.output)),
     };
 
     tokio::spawn(async move {
@@ -728,9 +755,10 @@ mod tests {
         let chat = ChatOptions {
             input: true,
             output: true,
+            mode: ChatOutputMode::Chatroom,
         };
         let mpv = spawn("mpv", &args, chat, tx).await.unwrap();
-        assert!(mpv.chat_overlay);
+        assert!(mpv.chat_script);
         // Give mpv a moment to load the script before pressing keys.
         tokio::time::sleep(Duration::from_millis(700)).await;
         mpv.chat("alice", "hello");

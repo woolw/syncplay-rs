@@ -71,8 +71,8 @@ The release binaries don't run there.
 ### Updating
 
 syncplay-rs updates itself. At startup it asks GitHub whether there's a
-newer release, and if there is, an **Update to X** button appears next to
-**Media directories…**. You can also press **Check for updates** there, or run
+newer release, and if there is, an **Update to X** button appears at the top
+of the window. You can also press **Check for updates** there, or run
 `syncplay-rs --update`. The download is checked against `SHA256SUMS` and
 replaces the installed copy. On macOS the whole `Syncplay-rs.app` is
 replaced, so its signature stays valid. The new version starts the next time
@@ -272,17 +272,24 @@ crashes, the app stays open with a **Restart mpv** button.
   remove it.
 - **Add** entries by pasting a URL or path, with **Add files…**, or by
   dropping files onto the window.
-- **Trusted domains…** edits the list. Entries can be `site.com`,
-  `*.site.com` (a `*` matches one subdomain level) or `site.com/path`.
+- The **Settings** tab, next to **Chat**, holds the chat options, the update
+  check, and the trusted domains and media directories lists. Chat and update
+  options apply and save as soon as you change them; the lists have their own
+  **Save** buttons. Trusted domain entries can be `site.com`, `*.site.com`
+  (a `*` matches one subdomain level) or `site.com/path`.
 - **Readiness** and **autoplay** work like in the official client. Managed
   rooms (`+room:PASSWORD`) are supported.
 - **Chat inside mpv**, like the official client. Press **Enter** in the
   mpv window to type a message, **Enter** again to send it and **Esc** to
-  cancel. Messages appear at the bottom left of the video and fade out after
-  15 seconds. While you're typing, recent ones are listed above the prompt.
-  Typing needs mpv 0.38 or newer. `chatInputEnabled` and `chatOutputEnabled`
-  in syncplay.ini turn either part off. With output off, messages appear as
-  plain OSD text. To use another key, put
+  cancel. Messages show in one of two styles, set in **Settings** (or
+  `chatOutputMode` in syncplay.ini): **Chatroom** lists them at the bottom
+  left of the video, fading out after 15 seconds; **Scrolling** slides each one
+  across the top of the video. While you're typing, recent ones are listed
+  above the prompt. Typing needs mpv 0.38 or newer. Typing and the chat
+  display can each be turned off in **Settings** (`chatInputEnabled` and
+  `chatOutputEnabled`); with the display off, messages appear as plain OSD
+  text. All chat settings apply to a running mpv straight away. To use
+  another key, put
   `KEY script-binding syncplay_rs_chat/chat` in mpv's `input.conf`.
 
 ## Debugging
